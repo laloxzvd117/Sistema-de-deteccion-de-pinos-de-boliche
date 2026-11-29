@@ -43,7 +43,7 @@ Sistema de visión por computadora para detectar y contar pinos de boliche en ti
 ### 1. Clonar el repositorio
 
 ```bash
-git clone https://github.com/laloxzvd117/Sistema-de-detecci-n-de-pinos-de-boliche.git
+git clone https://github.com/laloxzvd117/Sistema-de-deteccion-de-pinos-de-boliche.git
 cd Sistema-de-detecci-n-de-pinos-de-boliche
 ```
 
@@ -193,15 +193,5 @@ Variables ajustables en el código:
 - Verifica que el servidor FastAPI esté corriendo
 - Revisa la consola del navegador por errores de WebSocket
 
----
-
-## Autor
-
-**Eduardo** — Instituto Tecnológico de México, campus Veracruz
-Proyecto académico de Ingeniería en Sistemas Computacionales
-
----
-
-## Licencia
 
 Uso académico. Modelo y dataset propiedad del autor.
