@@ -193,5 +193,3 @@ Variables ajustables en el código:
 - Verifica que el servidor FastAPI esté corriendo
 - Revisa la consola del navegador por errores de WebSocket
 
-
-Uso académico. Modelo y dataset propiedad del autor.
