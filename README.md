@@ -44,7 +44,7 @@ Sistema de visión por computadora para detectar y contar pinos de boliche en ti
 
 ```bash
 git clone https://github.com/laloxzvd117/Sistema-de-deteccion-de-pinos-de-boliche.git
-cd Sistema-de-detecci-n-de-pinos-de-boliche
+cd Sistema-de-deteccion-de-pinos-de-boliche
 ```
 
 ### 2. Crear entorno virtual
