@@ -1,0 +1,177 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🏁 Resultados - Bowling Monitor</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="page-results">
+
+    <div class="results-container">
+        <header class="results-header">
+            <h1>🏁 Resultados Finales</h1>
+            <p id="resultTeamName" class="result-team">—</p>
+        </header>
+
+        <!-- Tabla de resultados -->
+        <div class="results-table-wrapper">
+            <table class="results-table" id="resultsTable">
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>Jugador</th>
+                        <th>Total Pinos</th>
+                        <th>Chuzas</th>
+                        <th>Spares</th>
+                        <th>Frames</th>
+                    </tr>
+                </thead>
+                <tbody id="resultsBody">
+                    <!-- Filas generadas por JS -->
+                </tbody>
+            </table>
+        </div>
+
+        <!-- Ganador destacado -->
+        <div id="winnerBanner" class="winner-banner" style="display: none;">
+            🏆 ¡Ganador: <span id="winnerName">—</span>!
+        </div>
+
+        <!-- Acciones -->
+        <div class="results-actions">
+            <button class="btn btn-primary btn-large" id="btnExport" onclick="exportExcel()">
+                📊 Exportar Excel
+            </button>
+            <a href="/setup" class="btn btn-secondary btn-large">
+                🔄 Nueva Partida
+            </a>
+        </div>
+
+        <!-- Mensaje de exportación -->
+        <div id="exportMessage" class="export-message" style="display: none;">
+        </div>
+    </div>
+
+    <script>
+        /**
+         * resultados.html - Script inline para cargar resultados finales
+         * Se conecta al WebSocket para recibir el scoreboard final.
+         */
+
+        let ws = null;
+
+        // ── Conectar WebSocket ────────────────────────────────
+        function connectWebSocket() {
+            const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${protocol}//${location.host}/ws`);
+
+            ws.onopen = () => {
+                console.log('✅ WS conectado');
+                // Solicitar scoreboard
+                ws.send(JSON.stringify({ type: 'get_scoreboard' }));
+            };
+
+            ws.onmessage = (event) => {
+                const msg = JSON.parse(event.data);
+                if (msg.type === 'scoreboard') {
+                    renderResults(msg.data);
+                }
+            };
+
+            ws.onclose = () => {
+                console.log('⚠️ WS desconectado. Reconectando...');
+                setTimeout(connectWebSocket, 3000);
+            };
+
+            ws.onerror = (err) => {
+                console.error('Error WS:', err);
+            };
+        }
+
+        // ── Renderizar resultados ─────────────────────────────
+        function renderResults(data) {
+            if (!data || data.status === 'no_game') {
+                document.getElementById('resultTeamName').textContent = 'No hay partida';
+                return;
+            }
+
+            document.getElementById('resultTeamName').textContent =
+                `Equipo: ${data.team_name}`;
+
+            const tbody = document.getElementById('resultsBody');
+            tbody.innerHTML = '';
+
+            // Ordenar por puntaje descendente
+            const sorted = [...data.players].sort(
+                (a, b) => b.total_score - a.total_score
+            );
+
+            sorted.forEach((player, idx) => {
+                const row = document.createElement('tr');
+                if (idx === 0 && data.is_finished) {
+                    row.classList.add('winner-row');
+                }
+
+                row.innerHTML = `
+                    <td>${idx + 1}</td>
+                    <td class="player-name">${player.name}</td>
+                    <td class="score-cell">${player.total_score}</td>
+                    <td>${player.strike_count}</td>
+                    <td>${player.spare_count}</td>
+                    <td>${player.frames.length}</td>
+                `;
+                tbody.appendChild(row);
+            });
+
+            // Mostrar ganador
+            if (data.is_finished && data.winner) {
+                const banner = document.getElementById('winnerBanner');
+                document.getElementById('winnerName').textContent = data.winner.name;
+                banner.style.display = 'block';
+            }
+        }
+
+        // ── Exportar Excel ────────────────────────────────────
+        async function exportExcel() {
+            const btn = document.getElementById('btnExport');
+            const msgDiv = document.getElementById('exportMessage');
+
+            btn.disabled = true;
+            btn.textContent = '⏳ Exportando...';
+
+            try {
+                const response = await fetch('/api/export', { method: 'POST' });
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.detail || 'Error al exportar');
+                }
+
+                msgDiv.textContent = `✅ Exportado: ${data.filename}`;
+                msgDiv.className = 'export-message export-success';
+                msgDiv.style.display = 'block';
+
+                // Descargar automáticamente
+                const link = document.createElement('a');
+                link.href = data.download_url;
+                link.download = data.filename;
+                link.click();
+
+            } catch (err) {
+                msgDiv.textContent = `❌ Error: ${err.message}`;
+                msgDiv.className = 'export-message export-error';
+                msgDiv.style.display = 'block';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '📊 Exportar Excel';
+            }
+        }
+
+        // ── Iniciar ───────────────────────────────────────────
+        connectWebSocket();
+    </script>
+
+</body>
+</html>

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🎳 Juego en Vivo - Bowling Monitor</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="page-game">
+
+    <!-- Header con estado actual -->
+    <header class="game-header">
+        <div class="game-info">
+            <span id="teamName" class="team-name">—</span>
+            <span id="gameStatus" class="game-status">CONECTANDO...</span>
+        </div>
+        <div class="current-turn">
+            <div class="turn-item">
+                <span class="turn-label">JUGADOR</span>
+                <span id="currentPlayer" class="turn-value">—</span>
+            </div>
+            <div class="turn-item">
+                <span class="turn-label">FRAME</span>
+                <span id="currentFrame" class="turn-value">—</span>
+            </div>
+            <div class="turn-item">
+                <span class="turn-label">TIRO</span>
+                <span id="currentShot" class="turn-value">—</span>
+            </div>
+        </div>
+    </header>
+
+    <!-- Video streams -->
+    <section class="video-section">
+        <div class="camera-feed">
+            <h3>📷 Cámara</h3>
+            <img src="/video/cam0" alt="Cámara" class="camera-stream">
+        </div>
+    </section>
+
+    <!-- Indicador de estado de visión -->
+    <section class="vision-status">
+        <span class="vision-label">Estado de visión:</span>
+        <span id="visionState" class="vision-badge vision-WAITING">WAITING</span>
+    </section>
+
+    <!-- Marcador / Scoreboard -->
+    <section class="scoreboard-section">
+        <h2>📊 Marcador</h2>
+        <div class="scoreboard-wrapper">
+            <table class="scoreboard" id="scoreboardTable">
+                <thead>
+                    <tr>
+                        <th class="col-player">Jugador</th>
+                        <th class="col-frame">F1</th>
+                        <th class="col-frame">F2</th>
+                        <th class="col-frame">F3</th>
+                        <th class="col-frame">F4</th>
+                        <th class="col-frame">F5</th>
+                        <th class="col-frame">F6</th>
+                        <th class="col-frame">F7</th>
+                        <th class="col-frame">F8</th>
+                        <th class="col-frame">F9</th>
+                        <th class="col-frame">F10</th>
+                        <th class="col-total">TOTAL</th>
+                    </tr>
+                </thead>
+                <tbody id="scoreboardBody">
+                    <!-- Filas generadas por JS -->
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <!-- Botones de corrección manual -->
+    <section class="manual-controls">
+        <h3>🛠️ Corrección Manual</h3>
+        <div class="controls-row">
+            <button class="btn btn-adjust" id="btnMinus" onclick="adjustPins(-1)">
+                ➖ Quitar pino
+            </button>
+            <span id="manualCount" class="manual-count">0</span>
+            <button class="btn btn-adjust" id="btnPlus" onclick="adjustPins(+1)">
+                ➕ Agregar pino
+            </button>
+        </div>
+        <div class="controls-row">
+            <button class="btn btn-primary" id="btnConfirm" onclick="confirmShot()">
+                ✅ Confirmar Tiro
+            </button>
+            <button class="btn btn-secondary" id="btnReset" onclick="resetManual()">
+                🔄 Reset
+            </button>
+        </div>
+        <p class="controls-hint">
+            Ajusta los pinos derribados manualmente si la visión falla.
+        </p>
+    </section>
+
+    <!-- Navegación -->
+    <div class="nav-actions">
+        <a href="/setup" class="btn btn-secondary">🏠 Inicio</a>
+        <a href="/results" class="btn btn-secondary">🏁 Ver Resultados</a>
+    </div>
+
+    <!-- Conexión WebSocket -->
+    <div id="wsStatus" class="ws-status ws-connecting">
+        🔄 Conectando...
+    </div>
+
+    <script src="/static/game.js"></script>
+</body>
+</html>

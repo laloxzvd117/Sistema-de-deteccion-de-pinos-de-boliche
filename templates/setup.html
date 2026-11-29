@@ -1,0 +1,159 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🎳 Configurar Partida - Bowling Monitor</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="page-setup">
+
+    <div class="setup-container">
+        <header class="setup-header">
+            <h1>🎳 Sistema de Monitoreo de Boliche</h1>
+            <p>Configura tu partida</p>
+        </header>
+
+        <form id="setupForm" class="setup-form">
+            <!-- Nombre del equipo -->
+            <div class="form-group">
+                <label for="teamName">Nombre del Equipo</label>
+                <input
+                    type="text"
+                    id="teamName"
+                    name="team"
+                    placeholder="Ej: Los Pinheads"
+                    required
+                    maxlength="50"
+                >
+            </div>
+
+            <!-- Número de jugadores -->
+            <div class="form-group">
+                <label for="playerCount">Número de Jugadores</label>
+                <select id="playerCount" name="playerCount" required>
+                    <option value="">— Selecciona —</option>
+                    <option value="1">1 jugador</option>
+                    <option value="2">2 jugadores</option>
+                    <option value="3">3 jugadores</option>
+                    <option value="4">4 jugadores</option>
+                </select>
+            </div>
+
+            <!-- Campos de nombres (generados dinámicamente) -->
+            <div id="playerNamesContainer" class="player-names-container">
+                <!-- Aquí se insertan los inputs de nombres -->
+            </div>
+
+            <!-- Botón de inicio -->
+            <button type="submit" class="btn btn-primary btn-large" id="startBtn">
+                🎮 Iniciar Partida
+            </button>
+        </form>
+
+        <!-- Mensajes de error -->
+        <div id="errorMessage" class="error-message" style="display: none;">
+        </div>
+    </div>
+
+    <script>
+        /**
+         * setup.js inline - Genera campos de nombres según cantidad elegida
+         */
+
+        const playerCountSelect = document.getElementById('playerCount');
+        const namesContainer = document.getElementById('playerNamesContainer');
+        const setupForm = document.getElementById('setupForm');
+        const errorDiv = document.getElementById('errorMessage');
+        const startBtn = document.getElementById('startBtn');
+
+        // ── Generar campos de nombres ─────────────────────────
+        playerCountSelect.addEventListener('change', function() {
+            const count = parseInt(this.value);
+            namesContainer.innerHTML = '';
+
+            if (count > 0) {
+                for (let i = 1; i <= count; i++) {
+                    const group = document.createElement('div');
+                    group.className = 'form-group';
+                    group.innerHTML = `
+                        <label for="player${i}">Jugador ${i}</label>
+                        <input
+                            type="text"
+                            id="player${i}"
+                            name="player${i}"
+                            placeholder="Nombre del jugador ${i}"
+                            required
+                            maxlength="30"
+                        >
+                    `;
+                    namesContainer.appendChild(group);
+                }
+            }
+        });
+
+        // ── Enviar formulario ─────────────────────────────────
+        setupForm.addEventListener('submit', async function(e) {
+            e.preventDefault();
+
+            const team = document.getElementById('teamName').value.trim();
+            const count = parseInt(playerCountSelect.value);
+
+            if (!team) {
+                showError('Ingresa el nombre del equipo.');
+                return;
+            }
+
+            if (!count || count < 1 || count > 4) {
+                showError('Selecciona el número de jugadores (1-4).');
+                return;
+            }
+
+            // Recoger nombres
+            const players = [];
+            for (let i = 1; i <= count; i++) {
+                const name = document.getElementById(`player${i}`).value.trim();
+                if (!name) {
+                    showError(`Ingresa el nombre del jugador ${i}.`);
+                    return;
+                }
+                players.push(name);
+            }
+
+            // Deshabilitar botón
+            startBtn.disabled = true;
+            startBtn.textContent = '⏳ Iniciando...';
+
+            try {
+                const response = await fetch('/api/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ team, players }),
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.detail || 'Error al iniciar la partida');
+                }
+
+                // Redirigir al juego
+                window.location.href = data.redirect || '/game';
+
+            } catch (err) {
+                showError(err.message);
+                startBtn.disabled = false;
+                startBtn.textContent = '🎮 Iniciar Partida';
+            }
+        });
+
+        function showError(msg) {
+            errorDiv.textContent = '⚠️ ' + msg;
+            errorDiv.style.display = 'block';
+            setTimeout(() => { errorDiv.style.display = 'none'; }, 5000);
+        }
+    </script>
+
+</body>
+</html>
