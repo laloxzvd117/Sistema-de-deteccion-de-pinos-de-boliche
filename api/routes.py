@@ -1,0 +1,252 @@
+"""
+Rutas REST de la API del sistema de monitoreo de boliche.
+
+Endpoints:
+    GET  /              → redirige a /setup
+    GET  /setup         → sirve setup.html
+    GET  /game          → sirve juego.html
+    GET  /results       → sirve resultados.html
+    POST /api/start     → inicia partida
+    POST /api/shot      → registra tiro manual (corrección)
+    POST /api/export    → exporta Excel
+    GET  /video/cam0    → MJPEG cámara (pinos, con overlay del pipeline)
+"""
+
+import asyncio
+from pathlib import Path
+from typing import AsyncGenerator, Dict, List, Optional
+
+import cv2
+import numpy as np
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from game.logic import GameLogic
+from storage.excel_writer import ExcelWriter
+from vision.camera import CameraStream
+from vision.detector import BowlingDetector
+from vision.pipeline import VisionPipeline
+
+EXPORTS_DIR: Path = Path(__file__).resolve().parent.parent / "exports"
+
+router: APIRouter = APIRouter()
+
+game_logic: GameLogic = GameLogic()
+excel_writer: ExcelWriter = ExcelWriter(exports_dir=str(EXPORTS_DIR))
+
+camera: Optional[CameraStream] = None
+detector: Optional[BowlingDetector] = None
+vision_pipeline: Optional[VisionPipeline] = None
+
+_event_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def init_vision_system(cam: CameraStream, det: BowlingDetector) -> None:
+    """Inyecta las instancias de visión y crea el pipeline."""
+    global camera, detector, vision_pipeline
+    camera = cam
+    detector = det
+    vision_pipeline = VisionPipeline(
+        camera=cam,
+        detector=det,
+        game_logic=game_logic,
+        excel_writer=excel_writer,
+        on_shot=_on_shot_callback,
+    )
+
+
+def start_vision_system() -> None:
+    """Arranca el pipeline."""
+    global _event_loop
+    if vision_pipeline is None:
+        return
+    _event_loop = asyncio.get_running_loop()
+    vision_pipeline.start()
+
+
+def stop_vision_system() -> None:
+    """Detiene el pipeline de visión."""
+    if vision_pipeline is not None:
+        vision_pipeline.stop()
+
+
+def _on_shot_callback(scoreboard: Dict) -> None:
+    """Envía el marcador por WebSocket desde el hilo del pipeline."""
+    if _event_loop is None or _event_loop.is_closed():
+        return
+    asyncio.run_coroutine_threadsafe(
+        _broadcast_scoreboard(scoreboard),
+        _event_loop,
+    )
+
+
+class StartGameRequest(BaseModel):
+    team: str = Field(..., min_length=1, max_length=50)
+    players: List[str] = Field(..., min_length=1, max_length=4)
+
+
+class ShotRequest(BaseModel):
+    knocked: int = Field(..., ge=0, le=10)
+
+
+# ── Páginas HTML ──────────────────────────────────────────────
+
+@router.get("/")
+async def root() -> RedirectResponse:
+    return RedirectResponse(url="/setup")
+
+
+@router.get("/setup", response_class=HTMLResponse)
+async def setup_page(request: Request) -> HTMLResponse:
+    return request.app.state.templates.TemplateResponse(
+        "setup.html", {"request": request},
+    )
+
+
+@router.get("/game", response_class=HTMLResponse)
+async def game_page(request: Request) -> HTMLResponse:
+    return request.app.state.templates.TemplateResponse(
+        "juego.html", {"request": request},
+    )
+
+
+@router.get("/results", response_class=HTMLResponse)
+async def results_page(request: Request) -> HTMLResponse:
+    return request.app.state.templates.TemplateResponse(
+        "resultados.html", {"request": request},
+    )
+
+
+# ── API REST ──────────────────────────────────────────────────
+
+@router.post("/api/start")
+async def start_game(body: StartGameRequest) -> dict:
+    try:
+        game = game_logic.new_game(team=body.team, players=body.players)
+        excel_writer.start_game_file(game)
+        return {
+            "game_id": game.game_id,
+            "status": game.status.name,
+            "redirect": "/game",
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/api/shot")
+async def register_shot(body: ShotRequest) -> dict:
+    try:
+        if game_logic.current_game is None:
+            raise RuntimeError("No hay partida activa.")
+
+        player_before = game_logic.current_game.current_player
+        if player_before is None:
+            raise RuntimeError("No hay jugador activo.")
+
+        frame_before = player_before.current_frame
+        frame_number = (
+            frame_before.frame_number
+            if frame_before
+            else len(player_before.frames) + 1
+        )
+        shot_number = (
+            frame_before.current_shot_number
+            if frame_before
+            else 1
+        )
+
+        game = game_logic.register_shot(knocked=body.knocked)
+
+        excel_writer.write_shot(
+            game=game,
+            player_name=player_before.name,
+            player_id=player_before.player_id,
+            frame_number=frame_number,
+            shot_number=shot_number,
+            knocked=body.knocked,
+        )
+
+        scoreboard = game_logic.get_scoreboard()
+        await _broadcast_scoreboard(scoreboard)
+        return scoreboard
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@router.post("/api/export")
+async def export_excel() -> dict:
+    game = game_logic.get_current_game()
+    if game is None:
+        raise HTTPException(status_code=404, detail="No hay partida activa")
+
+    filepath = excel_writer.export_summary(game)
+
+    return {
+        "download_url": f"/exports/{filepath.name}",
+        "filename": filepath.name,
+        "status": "exported",
+    }
+
+
+# ── Video streaming MJPEG ─────────────────────────────────────
+
+@router.get("/video/cam0")
+async def video_cam0() -> StreamingResponse:
+    """Stream MJPEG de la cámara (pinos + detección)."""
+    return StreamingResponse(
+        _generate_frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+def _get_display_frame() -> np.ndarray:
+    """Frame más reciente de la cámara con las últimas detecciones encima."""
+    if camera is not None:
+        raw = camera.get_frame()
+        if raw is not None:
+            if vision_pipeline is not None:
+                return vision_pipeline.render_frame(raw)
+            return raw
+
+    return _create_error_frame("Sin senal - Camara no inicializada")
+
+
+async def _generate_frames() -> AsyncGenerator[bytes, None]:
+    """Generador asíncrono de frames MJPEG."""
+    while True:
+        frame = _get_display_frame()
+
+        ret, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
+        if ret:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n"
+            )
+
+        await asyncio.sleep(1 / 25)
+
+
+def _create_error_frame(message: str) -> np.ndarray:
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.putText(
+        frame, message, (50, 240),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2,
+    )
+    return frame
+
+
+# ── Utilidades ────────────────────────────────────────────────
+
+async def _broadcast_scoreboard(scoreboard: dict) -> None:
+    try:
+        from api.websocket import manager
+        await manager.broadcast_json({
+            "type": "scoreboard",
+            "data": scoreboard,
+        })
+    except Exception as e:
+        print(f"Error en broadcast: {e}")
