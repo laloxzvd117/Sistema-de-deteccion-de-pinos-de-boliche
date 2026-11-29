@@ -1,0 +1,167 @@
+"""
+Pipeline de visión para el sistema de boliche.
+
+Corre en un hilo de fondo y conecta todas las piezas:
+    camera.py (video) → detector.py (pinos/bola)
+        → shot_state.py (ciclo del tiro)
+            → game_logic (marcador) → excel_writer + WebSocket
+
+Versión de una sola cámara:
+    Usa el mismo frame para detectar pinos y bola (por movimiento).
+"""
+
+import asyncio
+import threading
+from collections import deque
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+
+from game.logic import GameLogic
+from storage.excel_writer import ExcelWriter
+from vision.camera import CameraStream
+from vision.detector import BowlingDetector
+from vision.shot_state import ShotStateMachine
+
+PROCESS_INTERVAL: float = 0.02
+BALL_WINDOW: int = 5
+BALL_MIN_HITS: int = 3
+
+
+class VisionPipeline:
+    """
+    Hilo de fondo que procesa la cámara y registra tiros automáticamente.
+
+    Usa una sola cámara: detecta pinos por ROI/YOLO y bola por movimiento
+    sobre el mismo frame.
+    """
+
+    def __init__(
+        self,
+        camera: CameraStream,
+        detector: BowlingDetector,
+        game_logic: GameLogic,
+        excel_writer: ExcelWriter,
+        on_shot: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.camera: CameraStream = camera
+        self.detector: BowlingDetector = detector
+        self.game_logic: GameLogic = game_logic
+        self.excel_writer: ExcelWriter = excel_writer
+        self.state_machine: ShotStateMachine = ShotStateMachine(
+            get_remaining_pins=game_logic.get_remaining_pins,
+        )
+
+        self.on_shot: Optional[Callable[[Dict[str, Any]], None]] = on_shot
+
+        self.last_pins: List[bool] = [True] * 10
+        self.last_ball: bool = False
+
+        self.last_boxes: list = []
+        self._ball_hist: deque = deque(maxlen=BALL_WINDOW)
+        self._blocked_game: Any = None
+
+        self._lock: threading.Lock = threading.Lock()
+        self._running: bool = False
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._loop,
+            daemon=True,
+            name="VisionPipeline",
+        )
+        self._thread.start()
+        print("Pipeline de vision iniciado")
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        print("Pipeline de vision detenido")
+
+    def render_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Dibuja las últimas detecciones sobre el frame más reciente de la cámara."""
+        with self._lock:
+            pins, ball, boxes = self.last_pins, self.last_ball, self.last_boxes
+        return self.detector.draw_debug_overlay(frame, pins, ball, boxes)
+
+    def _loop(self) -> None:
+        while self._running:
+            try:
+                self._process_once()
+            except Exception as e:
+                print(f"Error en pipeline: {e}")
+            time.sleep(PROCESS_INTERVAL)
+
+    def _process_once(self) -> None:
+        """Procesa un ciclo: detecta pinos y bola sobre el mismo frame."""
+        frame = self.camera.get_frame()
+        if frame is None:
+            return
+
+        det = self.detector
+        if det.use_yolo and det._has_bowling_classes():
+            boxes = det.run_yolo(frame)
+            pins = det.pins_from_boxes(boxes)
+        else:
+            boxes = []
+            pins = det.detect_pins(frame)
+
+        self._ball_hist.append(det.detect_ball(frame))
+        ball = sum(self._ball_hist) >= BALL_MIN_HITS
+
+        with self._lock:
+            self.last_pins = pins
+            self.last_ball = ball
+            self.last_boxes = boxes
+
+        game = self.game_logic.current_game
+        if game is None or game is self._blocked_game:
+            return
+
+        result = self.state_machine.update(
+            ball_detected=ball,
+            pins_status=pins,
+        )
+
+        if result is not None:
+            self._register_detected_shot(result)
+
+    def _register_detected_shot(self, result: Dict[str, Any]) -> None:
+        game = self.game_logic.current_game
+        if game is None or game.current_player is None:
+            print("Tiro detectado sin partida activa. Ignorado.")
+            return
+
+        player = game.current_player
+        frame_obj = player.current_frame
+        frame_number = (
+            frame_obj.frame_number if frame_obj else len(player.frames) + 1
+        )
+        shot_number = frame_obj.current_shot_number if frame_obj else 1
+        knocked = result["knocked"]
+
+        try:
+            updated = self.game_logic.register_shot(knocked=knocked)
+        except (RuntimeError, ValueError) as e:
+            print(f"Tiro ignorado: {e}")
+            self._blocked_game = game
+            return
+
+        self.excel_writer.write_shot(
+            game=updated,
+            player_name=player.name,
+            player_id=player.player_id,
+            frame_number=frame_number,
+            shot_number=shot_number,
+            knocked=knocked,
+        )
+
+        if self.on_shot is not None:
+            self.on_shot(self.game_logic.get_scoreboard())
