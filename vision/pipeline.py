@@ -85,6 +85,16 @@ class VisionPipeline:
             self._thread = None
         print("Pipeline de vision detenido")
 
+    def get_vision_status(self) -> Dict[str, Any]:
+        """Estado de visión para el frontend, con avance del asentamiento."""
+        sm = self.state_machine
+        status: Dict[str, Any] = {"state": sm.current_state_name}
+        progress = sm.settle_progress
+        if progress is not None:
+            status["settle_elapsed"] = progress["elapsed"]
+            status["settle_min"] = progress["min"]
+        return status
+
     def render_frame(self, frame: np.ndarray) -> np.ndarray:
         """Dibuja las últimas detecciones sobre el frame más reciente de la cámara."""
         with self._lock:
