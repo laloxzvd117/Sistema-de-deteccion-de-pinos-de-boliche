@@ -4,8 +4,9 @@ Máquina de estados para el ciclo de un tiro de boliche.
 Gestiona el flujo completo de detección de un tiro:
     WAITING → BALL_DETECTED → SETTLING → SHOT_REGISTERED → WAITING
 
-El estado SETTLING espera SETTLE_SECONDS para que la máquina
-reponga/acomode los pinos antes de contar los derribados.
+El estado SETTLING espera al menos SETTLE_SECONDS y a que el conteo de
+pinos se mantenga estable STABLE_WINDOW_SECONDS (tope MAX_SETTLE_SECONDS)
+antes de contar los derribados.
 
 Uso:
     sm = ShotStateMachine()
@@ -22,13 +23,25 @@ from typing import Dict, List, Optional
 # ══════════════════════════════════════════════════════════════
 # TIEMPOS DEL CICLO DEL TIRO  (ajustar aquí)
 # ══════════════════════════════════════════════════════════════
-# Segundos que se espera, tras pasar la bola, a que los pinos
-# terminen de caer y la máquina los acomode. Durante este tiempo
-# NO se cuenta nada.
-SETTLE_SECONDS: float = 5.0
+# Mínimo de espera tras pasar la bola, para que los pinos terminen
+# de caer y el pinsetter los acomode. Durante este tiempo NO se cuenta.
+SETTLE_SECONDS: float = 7.0
+
+# Tras el mínimo, el conteo de pinos debe mantenerse igual este
+# tiempo para confirmar que nada se mueve (cubre reacomodos).
+STABLE_WINDOW_SECONDS: float = 2.0
+
+# Tope de seguridad: si el conteo nunca se estabiliza, se registra igual.
+MAX_SETTLE_SECONDS: float = 20.0
 
 # Segundos mínimos entre un tiro y el siguiente.
 COOLDOWN_SECONDS: float = 3.0
+
+# Disparo de respaldo: si la bola no se detecta pero los pinos de pie
+# bajan al menos DROP_MIN_PINS y el conteo se sostiene DROP_CONFIRM_SECONDS,
+# se inicia el asentamiento igual.
+DROP_MIN_PINS: int = 2
+DROP_CONFIRM_SECONDS: float = 0.7
 
 
 class ShotState(Enum):
@@ -59,14 +72,29 @@ class ShotStateMachine:
         cooldown: float = COOLDOWN_SECONDS,
         shot_registered_timeout: float = 5.0,
         get_remaining_pins=None,
+        stable_window: float = STABLE_WINDOW_SECONDS,
+        max_settling: float = MAX_SETTLE_SECONDS,
+        drop_min_pins: int = DROP_MIN_PINS,
+        drop_confirm: float = DROP_CONFIRM_SECONDS,
     ) -> None:
         self.state: ShotState = ShotState.WAITING
         self.settling_duration: float = settling_duration
+        self.stable_window: float = stable_window
+        self.max_settling: float = max_settling
+        self.drop_min_pins: int = drop_min_pins
+        self.drop_confirm: float = drop_confirm
+        self._from_fallback: bool = False
+        self._baseline: Optional[int] = None
+        self._baseline_pins: List[bool] = [True] * 10
+        self._watch_count: Optional[int] = None
+        self._watch_since: float = 0.0
         self.cooldown: float = cooldown
         self.shot_registered_timeout: float = shot_registered_timeout
 
         self._pins_before: List[bool] = [True] * 10
         self._settling_start: Optional[float] = None
+        self._last_count: Optional[int] = None
+        self._stable_since: float = 0.0
         self._last_shot_time: float = 0.0
         self._remaining_pins: int = 10
         self._get_remaining = get_remaining_pins
@@ -118,6 +146,9 @@ class ShotStateMachine:
         self.state = ShotState.WAITING
         self._pins_before = [True] * 10
         self._settling_start = None
+        self._last_count = None
+        self._from_fallback = False
+        self._clear_watch()
         self._last_shot_time = 0.0
         self._remaining_pins = 10
         print("🔄 Máquina de estados reiniciada")
@@ -161,6 +192,17 @@ class ShotStateMachine:
         """Retorna el nombre del estado actual como string."""
         return self.state.name
 
+    @property
+    def settle_progress(self) -> Optional[Dict[str, float]]:
+        """Avance del asentamiento para la interfaz, o None fuera de SETTLING."""
+        if self.state != ShotState.SETTLING or self._settling_start is None:
+            return None
+        return {
+            "elapsed": round(time.time() - self._settling_start, 1),
+            "min": self.settling_duration,
+            "max": self.max_settling,
+        }
+
     # ──────────────────────────────────────────────────────────
     # Handlers de estados
     # ──────────────────────────────────────────────────────────
@@ -179,17 +221,51 @@ class ShotStateMachine:
 
         Transición: si se detecta bola y pasó el cooldown → BALL_DETECTED.
         """
+        in_cooldown = now - self._last_shot_time < self.cooldown
+
         if ball_detected:
-            # Verificar cooldown entre tiros
-            if now - self._last_shot_time < self.cooldown:
+            self._clear_watch()
+            if in_cooldown:
                 return None
 
-            # Guardar estado de pinos en el momento exacto de detectar la bola
             self._pins_before = pins_status.copy()
+            self._from_fallback = False
             self.state = ShotState.BALL_DETECTED
             print("🎱 Bola detectada en el carril")
+            return None
+
+        if not in_cooldown and self._pin_drop_detected(pins_status, now):
+            self._pins_before = self._baseline_pins.copy()
+            self._from_fallback = True
+            self._clear_watch()
+            self.state = ShotState.SETTLING
+            self._begin_settling(now)
+            print("⚠️ Caída de pinos sin bola detectada, iniciando asentamiento")
 
         return None
+
+    def _pin_drop_detected(self, pins_status: List[bool], now: float) -> bool:
+        count = sum(1 for p in pins_status if p)
+
+        if count != self._watch_count:
+            self._watch_count = count
+            self._watch_since = now
+            return False
+
+        if now - self._watch_since < self.drop_confirm:
+            return False
+
+        if self._baseline is None or count > self._baseline:
+            self._baseline = count
+            self._baseline_pins = pins_status.copy()
+            return False
+
+        return self._baseline - count >= self.drop_min_pins
+
+    def _clear_watch(self) -> None:
+        self._baseline = None
+        self._watch_count = None
+        self._watch_since = 0.0
 
     def _handle_ball_detected(
         self,
@@ -205,10 +281,15 @@ class ShotStateMachine:
         """
         if not ball_detected:
             self.state = ShotState.SETTLING
-            self._settling_start = now
+            self._begin_settling(now)
             print("⏳ Pinos asentándose...")
 
         return None
+
+    def _begin_settling(self, now: float) -> None:
+        self._settling_start = now
+        self._last_count = None
+        self._stable_since = now
 
     def _handle_settling(
         self,
@@ -218,42 +299,66 @@ class ShotStateMachine:
         """
         Estado SETTLING: esperando que los pinos terminen de caer.
 
-        Transición: si pasó settling_duration → SHOT_REGISTERED.
-        Compara pinos antes y después para contar derribados.
+        Transición → SHOT_REGISTERED cuando pasó el mínimo
+        (settling_duration) Y el conteo lleva stable_window segundos
+        sin cambiar, o cuando se alcanza max_settling.
         """
         if self._settling_start is None:
-            self._settling_start = now
+            self._begin_settling(now)
             return None
 
+        standing_now = sum(1 for p in pins_status if p)
+        if standing_now != self._last_count:
+            self._last_count = standing_now
+            self._stable_since = now
+
         elapsed = now - self._settling_start
+        stable = (
+            elapsed >= self.settling_duration
+            and now - self._stable_since >= self.stable_window
+        )
+        timed_out = elapsed >= self.max_settling
 
-        if elapsed >= self.settling_duration:
-            standing_now = sum(1 for p in pins_status if p)
+        if not (stable or timed_out):
+            return None
 
-            # Obtener remaining_pins desde logic si hay callback
-            if self._get_remaining is not None:
-                self._remaining_pins = self._get_remaining()
+        if self._get_remaining is not None:
+            self._remaining_pins = self._get_remaining()
 
-            knocked = self._count_knocked(standing_now, self._remaining_pins)
+        knocked = self._count_knocked(standing_now, self._remaining_pins)
+        reason = "estable" if stable else "timeout"
 
-            result = {
-                "pins_before": self._pins_before.copy(),
-                "pins_after": pins_status.copy(),
-                "knocked": knocked,
-                "timestamp": now,
-                "forced": False,
-            }
-
-            self._pins_before = pins_status.copy()
-            self._last_shot_time = now
+        if self._from_fallback and knocked == 0:
             self._settling_start = None
-            self.state = ShotState.SHOT_REGISTERED
+            self._last_count = None
+            self._from_fallback = False
+            self._clear_watch()
+            self.state = ShotState.WAITING
+            print("↩️ Disparo de respaldo descartado: los pinos no cambiaron")
+            return None
 
-            print(f"🎯 Tiro registrado: {knocked} pinos derribados "
-                  f"(de pie: {standing_now}, quedaban: {self._remaining_pins})")
-            return result
+        result = {
+            "pins_before": self._pins_before.copy(),
+            "pins_after": pins_status.copy(),
+            "knocked": knocked,
+            "timestamp": now,
+            "forced": False,
+            "trigger": "pines" if self._from_fallback else "bola",
+            "settle_seconds": round(elapsed, 2),
+            "settle_reason": reason,
+        }
 
-        return None
+        self._pins_before = pins_status.copy()
+        self._last_shot_time = now
+        self._settling_start = None
+        self._last_count = None
+        self._from_fallback = False
+        self.state = ShotState.SHOT_REGISTERED
+
+        print(f"🎯 Tiro registrado: {knocked} pinos derribados "
+              f"(de pie: {standing_now}, quedaban: {self._remaining_pins}, "
+              f"{reason} a los {elapsed:.1f}s)")
+        return result
 
     def _handle_shot_registered(
         self,
@@ -270,6 +375,7 @@ class ShotStateMachine:
 
         if not ball_detected or time_since_shot > self.shot_registered_timeout:
             self.state = ShotState.WAITING
+            self._clear_watch()
             print("✅ Listo para el siguiente tiro")
 
         return None
