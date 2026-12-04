@@ -105,7 +105,7 @@ function handleWsMessage(msg) {
             break;
 
         case 'vision_state':
-            updateVisionState(msg.data.state);
+            updateVisionState(msg.data.state, msg.data);
             break;
 
         case 'pong':
@@ -275,7 +275,23 @@ function updateStatus(data) {
 /**
  * Actualiza el indicador de estado de visión.
  */
-function updateVisionState(state) {
+let settleTimer = null;
+
+function stopSettleTimer() {
+    if (settleTimer !== null) {
+        clearInterval(settleTimer);
+        settleTimer = null;
+    }
+}
+
+function renderSettleLabel(startedAt, minSeconds) {
+    const elapsed = (Date.now() - startedAt) / 1000;
+    els.visionState.textContent = elapsed < minSeconds
+        ? `ESTABILIZANDO ${Math.floor(elapsed)}/${minSeconds} s`
+        : 'ESTABILIZANDO · CONFIRMANDO';
+}
+
+function updateVisionState(state, info = {}) {
     const stateLabels = {
         'WAITING':          'ESPERANDO',
         'BALL_DETECTED':    'BOLA DETECTADA',
@@ -285,8 +301,16 @@ function updateVisionState(state) {
     const validStates = Object.keys(stateLabels);
     const internalState = validStates.includes(state) ? state : 'WAITING';
 
+    stopSettleTimer();
     els.visionState.textContent = stateLabels[internalState];
     els.visionState.className = `vision-badge vision-${internalState}`;
+
+    if (internalState === 'SETTLING' && info.settle_min) {
+        const startedAt = Date.now() - (info.settle_elapsed || 0) * 1000;
+        renderSettleLabel(startedAt, info.settle_min);
+        settleTimer = setInterval(
+            () => renderSettleLabel(startedAt, info.settle_min), 250);
+    }
 }
 
 // ──────────────────────────────────────────────
