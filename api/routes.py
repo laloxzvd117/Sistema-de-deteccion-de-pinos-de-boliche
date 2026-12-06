@@ -53,6 +53,7 @@ def init_vision_system(cam: CameraStream, det: BowlingDetector) -> None:
         game_logic=game_logic,
         excel_writer=excel_writer,
         on_shot=_on_shot_callback,
+        on_turn=_on_turn_callback,
     )
 
 
@@ -77,6 +78,16 @@ def _on_shot_callback(scoreboard: Dict) -> None:
         return
     asyncio.run_coroutine_threadsafe(
         _broadcast_scoreboard(scoreboard),
+        _event_loop,
+    )
+
+
+def _on_turn_callback(turn: Dict) -> None:
+    """Envía el aviso de próximo turno (cuenta regresiva) desde el pipeline."""
+    if _event_loop is None or _event_loop.is_closed():
+        return
+    asyncio.run_coroutine_threadsafe(
+        _broadcast_turn(turn),
         _event_loop,
     )
 
@@ -125,6 +136,10 @@ async def start_game(body: StartGameRequest) -> dict:
     try:
         game = game_logic.new_game(team=body.team, players=body.players)
         excel_writer.start_game_file(game)
+        # La partida arranca con la visión en pausa; el frontend mostrará
+        # la cuenta regresiva del primer tiro y luego llamará a /api/resume.
+        if vision_pipeline is not None:
+            vision_pipeline.pause()
         return {
             "game_id": game.game_id,
             "status": game.status.name,
@@ -132,6 +147,32 @@ async def start_game(body: StartGameRequest) -> dict:
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/turn")
+async def current_turn() -> dict:
+    """Turno actual, para que el frontend pida la primera cuenta regresiva."""
+    return _current_turn_event()
+
+
+@router.post("/api/resume")
+async def resume_vision() -> dict:
+    """El frontend llama aquí al terminar la cuenta regresiva (¡Comienza!)."""
+    if vision_pipeline is None:
+        raise HTTPException(status_code=409, detail="Visión no inicializada")
+    vision_pipeline.resume()
+    return {"status": "resumed"}
+
+
+@router.post("/api/reset")
+async def reset_game() -> dict:
+    """Reinicia la partida: borra el marcador y detiene el conteo."""
+    if vision_pipeline is not None:
+        vision_pipeline.pause()
+        vision_pipeline.state_machine.reset()
+    game_logic.reset()
+    await _broadcast_scoreboard(game_logic.get_scoreboard())
+    return {"status": "reset"}
 
 
 @router.post("/api/shot")
@@ -156,6 +197,13 @@ async def register_shot(body: ShotRequest) -> dict:
             else 1
         )
 
+        before = {
+            "player_id": player_before.player_id,
+            "name": player_before.name,
+            "frame": frame_number,
+            "shot": shot_number,
+        }
+
         game = game_logic.register_shot(knocked=body.knocked)
 
         excel_writer.write_shot(
@@ -169,6 +217,12 @@ async def register_shot(body: ShotRequest) -> dict:
 
         scoreboard = game_logic.get_scoreboard()
         await _broadcast_scoreboard(scoreboard)
+
+        # Mismo flujo que un tiro por visión: pausar y avisar el próximo turno.
+        if vision_pipeline is not None:
+            vision_pipeline.pause()
+            await _broadcast_turn(vision_pipeline._build_turn_event(before, game))
+
         return scoreboard
 
     except ValueError as e:
@@ -250,3 +304,29 @@ async def _broadcast_scoreboard(scoreboard: dict) -> None:
         })
     except Exception as e:
         print(f"Error en broadcast: {e}")
+
+
+async def _broadcast_turn(turn: dict) -> None:
+    try:
+        from api.websocket import manager
+        await manager.broadcast_json({
+            "type": "turn",
+            "data": turn,
+        })
+    except Exception as e:
+        print(f"Error en broadcast de turno: {e}")
+
+
+def _current_turn_event() -> dict:
+    """Describe el turno actual para el aviso inicial de cuenta regresiva."""
+    game = game_logic.current_game
+    if game is None or game.is_finished or game.current_player is None:
+        return {"kind": "finished"}
+    player = game.current_player
+    return {
+        "kind": "next_player",
+        "player_id": player.player_id,
+        "name": player.name,
+        "frame": game.current_frame_number,
+        "shot": game.current_shot_number,
+    }
