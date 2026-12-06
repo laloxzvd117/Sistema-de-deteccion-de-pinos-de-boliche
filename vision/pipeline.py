@@ -44,6 +44,7 @@ class VisionPipeline:
         game_logic: GameLogic,
         excel_writer: ExcelWriter,
         on_shot: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_turn: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.camera: CameraStream = camera
         self.detector: BowlingDetector = detector
@@ -54,6 +55,7 @@ class VisionPipeline:
         )
 
         self.on_shot: Optional[Callable[[Dict[str, Any]], None]] = on_shot
+        self.on_turn: Optional[Callable[[Dict[str, Any]], None]] = on_turn
 
         self.last_pins: List[bool] = [True] * 10
         self.last_ball: bool = False
@@ -62,9 +64,35 @@ class VisionPipeline:
         self._ball_hist: deque = deque(maxlen=BALL_WINDOW)
         self._blocked_game: Any = None
 
+        # El pipeline arranca pausado: la visión no cuenta tiros hasta
+        # que el frontend termina la cuenta regresiva y llama a resume().
+        self._paused: bool = True
+
         self._lock: threading.Lock = threading.Lock()
         self._running: bool = False
         self._thread: Optional[threading.Thread] = None
+
+    def pause(self) -> None:
+        """Detiene el conteo de tiros sin apagar el hilo de visión."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Reanuda el conteo de tiros tras la cuenta regresiva.
+
+        Es idempotente: si hay varias pestañas abiertas, cada una llama
+        a /api/resume al terminar su cuenta y solo la primera surte efecto.
+        """
+        if not self._paused:
+            return
+        with self._lock:
+            self._ball_hist.clear()
+            self.last_ball = False
+        self.state_machine.reset()
+        self._paused = False
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
 
     def start(self) -> None:
         if self._running:
@@ -131,6 +159,11 @@ class VisionPipeline:
             self.last_ball = ball
             self.last_boxes = boxes
 
+        # En pausa seguimos mostrando el video y las detecciones,
+        # pero no avanzamos la máquina de estados ni contamos tiros.
+        if self._paused:
+            return
+
         game = self.game_logic.current_game
         if game is None or game is self._blocked_game:
             return
@@ -157,6 +190,14 @@ class VisionPipeline:
         shot_number = frame_obj.current_shot_number if frame_obj else 1
         knocked = result["knocked"]
 
+        # Antes del tiro: ¿quién tiraba y en qué frame/tiro?
+        before = {
+            "player_id": player.player_id,
+            "name": player.name,
+            "frame": frame_number,
+            "shot": shot_number,
+        }
+
         try:
             updated = self.game_logic.register_shot(knocked=knocked)
         except (RuntimeError, ValueError) as e:
@@ -175,3 +216,38 @@ class VisionPipeline:
 
         if self.on_shot is not None:
             self.on_shot(self.game_logic.get_scoreboard())
+
+        # Tras cada tiro pausamos la visión y pedimos al frontend que
+        # muestre el aviso + cuenta regresiva del siguiente tiro.
+        self.pause()
+        if self.on_turn is not None:
+            self.on_turn(self._build_turn_event(before, updated))
+
+    def _build_turn_event(
+        self, before: Dict[str, Any], game: Any
+    ) -> Dict[str, Any]:
+        """Describe qué sigue tras un tiro, para el aviso del frontend."""
+        if game.is_finished or game.current_player is None:
+            return {"kind": "finished"}
+
+        nxt = game.current_player
+        frame_number = game.current_frame_number
+        shot_number = game.current_shot_number
+
+        same_player = nxt.player_id == before["player_id"]
+        new_round = frame_number != before["frame"]
+
+        if not same_player:
+            kind = "next_player"
+        elif new_round:
+            kind = "next_round"
+        else:
+            kind = "next_shot"
+
+        return {
+            "kind": kind,
+            "player_id": nxt.player_id,
+            "name": nxt.name,
+            "frame": frame_number,
+            "shot": shot_number,
+        }
