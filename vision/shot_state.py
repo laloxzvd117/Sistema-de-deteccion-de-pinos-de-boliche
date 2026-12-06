@@ -8,6 +8,10 @@ El estado SETTLING espera al menos SETTLE_SECONDS y a que el conteo de
 pinos se mantenga estable STABLE_WINDOW_SECONDS (tope MAX_SETTLE_SECONDS)
 antes de contar los derribados.
 
+El conteo que se compara no es el del frame actual sino el valor más
+frecuente de la última ventana SMOOTH_WINDOW_SECONDS, para que un
+parpadeo del detector no reinicie la ventana de estabilidad.
+
 Uso:
     sm = ShotStateMachine()
     resultado = sm.update(ball_detected=True, pins_status=[True]*10)
@@ -16,8 +20,9 @@ Uso:
 """
 
 import time
+from collections import Counter, deque
 from enum import Enum, auto
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 
 # ══════════════════════════════════════════════════════════════
@@ -33,6 +38,10 @@ STABLE_WINDOW_SECONDS: float = 2.0
 
 # Tope de seguridad: si el conteo nunca se estabiliza, se registra igual.
 MAX_SETTLE_SECONDS: float = 20.0
+
+# Ventana sobre la que se toma el conteo más frecuente de pinos. Filtra
+# el parpadeo del detector (una persona que cruza, un frame quemado).
+SMOOTH_WINDOW_SECONDS: float = 1.0
 
 # Segundos mínimos entre un tiro y el siguiente.
 COOLDOWN_SECONDS: float = 3.0
@@ -76,11 +85,14 @@ class ShotStateMachine:
         max_settling: float = MAX_SETTLE_SECONDS,
         drop_min_pins: int = DROP_MIN_PINS,
         drop_confirm: float = DROP_CONFIRM_SECONDS,
+        smooth_window: float = SMOOTH_WINDOW_SECONDS,
     ) -> None:
         self.state: ShotState = ShotState.WAITING
         self.settling_duration: float = settling_duration
         self.stable_window: float = stable_window
         self.max_settling: float = max_settling
+        self.smooth_window: float = smooth_window
+        self._count_samples: Deque[Tuple[float, int]] = deque()
         self.drop_min_pins: int = drop_min_pins
         self.drop_confirm: float = drop_confirm
         self._from_fallback: bool = False
@@ -126,6 +138,7 @@ class ShotStateMachine:
             }
         """
         now = time.time()
+        self._push_count(sum(1 for p in pins_status if p), now)
 
         if self.state == ShotState.WAITING:
             return self._handle_waiting(ball_detected, pins_status, now)
@@ -149,6 +162,7 @@ class ShotStateMachine:
         self._last_count = None
         self._from_fallback = False
         self._clear_watch()
+        self._count_samples.clear()
         self._last_shot_time = 0.0
         self._remaining_pins = 10
         print("🔄 Máquina de estados reiniciada")
@@ -245,7 +259,7 @@ class ShotStateMachine:
         return None
 
     def _pin_drop_detected(self, pins_status: List[bool], now: float) -> bool:
-        count = sum(1 for p in pins_status if p)
+        count = self._smoothed_count(sum(1 for p in pins_status if p))
 
         if count != self._watch_count:
             self._watch_count = count
@@ -290,6 +304,7 @@ class ShotStateMachine:
         self._settling_start = now
         self._last_count = None
         self._stable_since = now
+        self._count_samples.clear()
 
     def _handle_settling(
         self,
@@ -307,7 +322,7 @@ class ShotStateMachine:
             self._begin_settling(now)
             return None
 
-        standing_now = sum(1 for p in pins_status if p)
+        standing_now = self._smoothed_count(sum(1 for p in pins_status if p))
         if standing_now != self._last_count:
             self._last_count = standing_now
             self._stable_since = now
@@ -383,6 +398,24 @@ class ShotStateMachine:
     # ──────────────────────────────────────────────────────────
     # Utilidades
     # ──────────────────────────────────────────────────────────
+
+    def _push_count(self, count: int, now: float) -> None:
+        """Registra el conteo del frame y descarta lo que salió de la ventana."""
+        self._count_samples.append((now, count))
+        limit = now - self.smooth_window
+        while self._count_samples and self._count_samples[0][0] < limit:
+            self._count_samples.popleft()
+
+    def _smoothed_count(self, fallback: int) -> int:
+        """Conteo más frecuente de la ventana; ante empate, el más reciente."""
+        if not self._count_samples:
+            return fallback
+        freq = Counter(c for _, c in self._count_samples)
+        top = max(freq.values())
+        for _, c in reversed(self._count_samples):
+            if freq[c] == top:
+                return c
+        return fallback
 
     @staticmethod
     def _count_knocked(standing_now: int, remaining_pins: int = 10) -> int:
