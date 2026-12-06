@@ -35,7 +35,20 @@ const els = {
     btnPlus:       document.getElementById('btnPlus'),
     btnConfirm:    document.getElementById('btnConfirm'),
     btnReset:      document.getElementById('btnReset'),
+    btnRestart:    document.getElementById('btnRestart'),
+    countdownOverlay: document.getElementById('countdownOverlay'),
+    countdownTitle:   document.getElementById('countdownTitle'),
+    countdownPlayer:  document.getElementById('countdownPlayer'),
+    countdownNumber:  document.getElementById('countdownNumber'),
+    countdownRing:    document.getElementById('countdownRing'),
 };
+
+// Segundos de la cuenta regresiva antes de cada tiro. Súbelo a 8 si
+// los jugadores necesitan más tiempo para acomodarse en el carril.
+const COUNTDOWN_SECONDS = 5;
+
+// Evita que dos cuentas regresivas corran a la vez.
+let countdownRunning = false;
 
 // ──────────────────────────────────────────────
 // WebSocket
@@ -59,6 +72,8 @@ function connectWebSocket() {
 
         // Solicitar scoreboard inicial
         ws.send(JSON.stringify({ type: 'get_scoreboard' }));
+        // Pedir el turno actual para lanzar la primera cuenta regresiva.
+        requestInitialTurn();
     };
 
     ws.onmessage = (event) => {
@@ -106,6 +121,10 @@ function handleWsMessage(msg) {
 
         case 'vision_state':
             updateVisionState(msg.data.state, msg.data);
+            break;
+
+        case 'turn':
+            handleTurn(msg.data);
             break;
 
         case 'pong':
@@ -314,6 +333,128 @@ function updateVisionState(state, info = {}) {
 }
 
 // ──────────────────────────────────────────────
+// Aviso de turno + cuenta regresiva
+// ──────────────────────────────────────────────
+
+/**
+ * Textos del aviso según el tipo de turno.
+ */
+function turnTexts(turn) {
+    switch (turn.kind) {
+        case 'next_player':
+            return { title: 'Turno de', player: turn.name };
+        case 'next_round':
+            return { title: 'Siguiente ronda', player: turn.name };
+        case 'next_shot':
+            return { title: 'Siguiente tiro', player: turn.name };
+        default:
+            return null; // finished
+    }
+}
+
+/**
+ * Recibe el evento de turno y lanza la cuenta regresiva 3-2-1-¡Comienza!
+ * Al terminar, avisa al backend que reanude la visión.
+ */
+function handleTurn(turn) {
+    if (turn.kind === 'finished') {
+        hideCountdown();
+        return;
+    }
+    if (countdownRunning) return;
+    const texts = turnTexts(turn);
+    if (texts === null) return;
+    runCountdown(texts.title, texts.player);
+}
+
+function hideCountdown() {
+    els.countdownOverlay.classList.add('hidden');
+    countdownRunning = false;
+}
+
+/**
+ * Al cargar la página de juego, pide el turno actual para arrancar
+ * la cuenta regresiva del primer tiro (la partida inicia en pausa).
+ */
+async function requestInitialTurn() {
+    try {
+        const res = await fetch('/api/turn');
+        if (res.ok) handleTurn(await res.json());
+    } catch (err) {
+        console.error('Error pidiendo turno inicial:', err);
+    }
+}
+
+/**
+ * Pinta un paso de la cuenta y reinicia sus animaciones.
+ * step: 3, 2, 1 o 'go'.
+ */
+function paintCountdownStep(step) {
+    const ring = els.countdownRing;
+    els.countdownNumber.textContent = step === 'go' ? '¡Comienza!' : step;
+    // Hay colores definidos para 3, 2, 1 y go; los números mayores
+    // reutilizan el color del 3.
+    ring.dataset.step = step === 'go' ? 'go' : String(Math.min(step, 3));
+
+    // Forzar reflow para que las animaciones vuelvan a correr en cada paso.
+    ring.classList.remove('ticking');
+    void ring.offsetWidth;
+    if (step !== 'go') ring.classList.add('ticking');
+}
+
+/**
+ * Muestra el overlay y corre 3 → 2 → 1 → ¡Comienza! y luego /api/resume.
+ */
+function runCountdown(title, playerName) {
+    countdownRunning = true;
+    els.countdownTitle.textContent = title;
+    els.countdownPlayer.textContent = playerName;
+    els.countdownOverlay.classList.remove('hidden');
+
+    let n = COUNTDOWN_SECONDS;
+    paintCountdownStep(n);
+
+    const tick = setInterval(() => {
+        n -= 1;
+        if (n > 0) {
+            paintCountdownStep(n);
+        } else if (n === 0) {
+            paintCountdownStep('go');
+        } else {
+            clearInterval(tick);
+            hideCountdown();
+            resumeVision();
+        }
+    }, 1000);
+}
+
+/**
+ * Pide al backend reanudar el conteo de visión tras la cuenta regresiva.
+ */
+async function resumeVision() {
+    try {
+        await fetch('/api/resume', { method: 'POST' });
+    } catch (err) {
+        console.error('Error al reanudar visión:', err);
+    }
+}
+
+/**
+ * Reinicia la partida completa, con confirmación.
+ */
+async function restartGame() {
+    const ok = confirm('¿Seguro? Se borrará el marcador y la partida actual.');
+    if (!ok) return;
+    try {
+        await fetch('/api/reset', { method: 'POST' });
+        // Tras reiniciar, volver al inicio para armar una partida nueva.
+        window.location.href = '/setup';
+    } catch (err) {
+        alert(`❌ Error al reiniciar: ${err.message}`);
+    }
+}
+
+// ──────────────────────────────────────────────
 // Corrección manual
 // ──────────────────────────────────────────────
 
@@ -389,6 +530,7 @@ function updateWsStatus(state, text) {
 window.adjustPins = adjustPins;
 window.resetManual = resetManual;
 window.confirmShot = confirmShot;
+window.restartGame = restartGame;
 
 // Iniciar conexión al cargar la página
 document.addEventListener('DOMContentLoaded', () => {
