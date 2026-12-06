@@ -1,0 +1,727 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Demo — Sistema de detección de pinos</title>
+<style>
+  /* Plan: tema arcade oscuro con acentos neón, igual al sistema real.
+     Tokens compartidos, base del body y reduced-motion. El resto de las
+     reglas va junto a su sección. */
+  :root{--bg-primary:#0a0a1a;--bg-secondary:#141428;--bg-card:#1a1a2e;--bg-input:#252545;
+    --accent-cyan:#00f0ff;--accent-magenta:#ff00aa;--accent-yellow:#ffee00;--accent-green:#00ff88;
+    --accent-red:#ff3355;--accent-orange:#ff8800;--text-primary:#fff;--text-secondary:#a0a0c0;
+    --text-muted:#606080;--border-color:#30305a;--glow-cyan:0 0 10px rgba(0,240,255,.3);
+    --font:'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;--r-sm:4px;--r-md:8px;--r-lg:12px;--r-full:9999px}
+  *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+  body{font-family:var(--font);background:var(--bg-primary);color:var(--text-primary);
+    line-height:1.6;min-height:100vh;padding:12px;max-width:1180px;margin:0 auto;overflow-x:hidden}
+  body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;
+    background-image:linear-gradient(rgba(0,240,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,240,255,.03) 1px,transparent 1px);
+    background-size:40px 40px}
+  body>*{position:relative;z-index:1}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+  .demo-banner{display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;
+    background:rgba(255,136,0,.1);border:1px solid var(--accent-orange);border-radius:var(--r-md);
+    padding:10px 14px;margin-bottom:12px}
+  .demo-banner strong{color:var(--accent-orange);font-size:.8rem;letter-spacing:.14em;text-transform:uppercase}
+  .demo-banner p{color:var(--text-secondary);font-size:.82rem;margin:0}
+  .demo-banner a{color:var(--accent-cyan)}
+</style>
+<div class="demo-banner">
+  <div>
+    <strong>Demo interactiva</strong>
+    <p>Partida, marcador y cámara son <b>simulados</b>: no hay YOLO ni cámara real corriendo en esta página.
+       El sistema real detecta los pinos con YOLOv8 sobre video de una cámara USB.</p>
+  </div>
+</div>
+
+<style>
+  .game-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;
+    background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--r-lg);
+    padding:12px 18px;margin-bottom:12px}
+  .team-name{font-size:1.3rem;font-weight:700;color:var(--accent-cyan);display:block}
+  .game-status{font-size:.75rem;color:var(--text-secondary);text-transform:uppercase;letter-spacing:1px}
+  .current-turn{display:flex;gap:28px}
+  .turn-item{display:flex;flex-direction:column;align-items:center}
+  .turn-label{font-size:.68rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:1px}
+  .turn-value{font-size:1.6rem;font-weight:700;color:var(--accent-yellow);min-width:58px;text-align:center;line-height:1.2}
+</style>
+<header class="game-header">
+  <div>
+    <span class="team-name">Centro Deportivo Veracruzano</span>
+    <span class="game-status" id="gameStatus">EN CURSO</span>
+  </div>
+  <div class="current-turn">
+    <div class="turn-item"><span class="turn-label">Jugador</span><span class="turn-value" id="curPlayer">—</span></div>
+    <div class="turn-item"><span class="turn-label">Frame</span><span class="turn-value" id="curFrame">—</span></div>
+    <div class="turn-item"><span class="turn-label">Tiro</span><span class="turn-value" id="curShot">—</span></div>
+  </div>
+</header>
+
+<style>
+  .top-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-bottom:12px}
+  @media (max-width:860px){.top-grid{grid-template-columns:1fr}}
+  .panel{background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--r-lg);padding:12px}
+  .panel h3{font-size:.75rem;color:var(--text-secondary);text-transform:uppercase;letter-spacing:1px;
+    margin-bottom:8px;text-align:center;font-weight:700}
+  .lane-wrap{position:relative;border-radius:var(--r-md);overflow:hidden;background:#05050f}
+  .lane-svg{display:block;width:100%;height:auto}
+  .hud{position:absolute;top:6px;left:8px;font-size:.72rem;font-weight:700;line-height:1.5;
+    text-shadow:0 1px 3px #000;pointer-events:none}
+  .hud .ball-yes{color:var(--accent-yellow)}
+  .hud .ball-no{color:var(--text-muted)}
+  .hud .mode{color:var(--text-secondary);font-weight:400}
+  .hud .standing{color:var(--accent-cyan)}
+  .pin-box{fill:none;stroke:var(--accent-green);stroke-width:1.6}
+  .pin-tag{fill:var(--accent-green);font-size:6px;font-family:var(--font);font-weight:700}
+  .pin-body{fill:#f2f2f7}
+  .pin-stripe{fill:var(--accent-red)}
+  .pin-down{opacity:.18}
+  .ball{fill:var(--accent-magenta);stroke:#fff;stroke-width:1;opacity:0}
+  .ball.rolling{opacity:1}
+</style>
+
+<style>
+  .vision-status{display:flex;align-items:center;justify-content:center;gap:12px;padding:8px 12px;
+    background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--r-md);margin-bottom:12px}
+  .vision-label{color:var(--text-secondary);font-size:.8rem}
+  .vision-badge{padding:4px 14px;border-radius:var(--r-full);font-weight:700;font-size:.8rem;letter-spacing:1px}
+  .vision-WAITING{background:rgba(0,240,255,.15);color:var(--accent-cyan);border:1px solid var(--accent-cyan)}
+  .vision-BALL_DETECTED{background:rgba(255,238,0,.15);color:var(--accent-yellow);border:1px solid var(--accent-yellow)}
+  .vision-SETTLING{background:rgba(255,136,0,.15);color:var(--accent-orange);border:1px solid var(--accent-orange)}
+  .vision-SHOT_REGISTERED{background:rgba(0,255,136,.15);color:var(--accent-green);border:1px solid var(--accent-green)}
+  .log{font-family:ui-monospace,'Cascadia Code',Menlo,Consolas,monospace;font-size:.72rem;line-height:1.75;
+    background:#05050f;border:1px solid var(--border-color);border-radius:var(--r-md);
+    padding:10px 12px;height:176px;overflow-y:auto;color:var(--text-secondary)}
+  .log div{white-space:pre-wrap;word-break:break-word}
+  .log .ok{color:var(--accent-green)}
+  .log .warn{color:var(--accent-orange)}
+  .log .info{color:var(--accent-cyan)}
+</style>
+
+<div class="top-grid">
+  <section class="panel">
+    <h3>Cámara (simulada)</h3>
+    <div class="lane-wrap">
+      <svg class="lane-svg" viewBox="0 0 320 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vista simulada de los pinos">
+        <defs>
+          <linearGradient id="lane" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#241a0e"/><stop offset="100%" stop-color="#0d0a06"/>
+          </linearGradient>
+          <g id="pinShape">
+            <path class="pin-body" d="M0,-13 c2.8,0 4.6,2.6 4.6,5.4 c0,1.9 -0.9,3 -1.8,4.4 c2.2,2 3.7,4.8 3.7,8.3 c0,4.6 -2.7,7.4 -6.5,7.4 c-3.8,0 -6.5,-2.8 -6.5,-7.4 c0,-3.5 1.5,-6.3 3.7,-8.3 c-0.9,-1.4 -1.8,-2.5 -1.8,-4.4 c0,-2.8 1.8,-5.4 4.6,-5.4 z"/>
+            <rect class="pin-stripe" x="-4.3" y="-3.4" width="8.6" height="2"/>
+          </g>
+        </defs>
+        <rect width="320" height="200" fill="url(#lane)"/>
+        <path d="M70,200 L250,200 L205,40 L115,40 Z" fill="#2e2112" opacity=".55"/>
+        <g id="pinsLayer"></g>
+        <circle class="ball" id="ball" cx="160" cy="195" r="11"/>
+      </svg>
+      <div class="hud">
+        <div id="hudBall" class="ball-no">BOLA: NO</div>
+        <div class="mode">Modo: YOLO</div>
+        <div class="standing">Pinos en pie: <span id="hudStanding">10</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h3>Consola del servidor</h3>
+    <div class="log" id="log" aria-live="polite"></div>
+  </section>
+</div>
+
+<div class="vision-status">
+  <span class="vision-label">Estado de visión:</span>
+  <span id="visionState" class="vision-badge vision-WAITING">ESPERANDO</span>
+</div>
+
+<style>
+  .scoreboard-section{background:var(--bg-secondary);border:1px solid var(--border-color);
+    border-radius:var(--r-lg);padding:12px;margin-bottom:12px}
+  .scoreboard-section h2{font-size:1rem;color:var(--text-secondary);text-transform:uppercase;
+    letter-spacing:1px;margin-bottom:10px}
+  .sb-wrap{overflow-x:auto}
+  table.scoreboard{width:100%;border-collapse:collapse;min-width:680px}
+  .scoreboard th{background:var(--bg-card);padding:6px;font-size:.68rem;text-transform:uppercase;
+    letter-spacing:1px;color:var(--text-secondary);border:1px solid var(--border-color);text-align:center}
+  .scoreboard th.col-player{min-width:110px;text-align:left;padding-left:12px}
+  .scoreboard th.col-total{background:rgba(0,240,255,.1);color:var(--accent-cyan);min-width:72px}
+  .scoreboard td{padding:5px;border:1px solid var(--border-color);text-align:center;font-size:.8rem}
+  .scoreboard td.col-player{text-align:left;padding-left:12px;font-weight:600;white-space:nowrap;vertical-align:middle}
+  .scoreboard td.col-total{font-weight:700;font-size:1.1rem;color:var(--accent-cyan);
+    background:rgba(0,240,255,.05);vertical-align:middle}
+  .scoreboard tr.current-player td{background:rgba(255,238,0,.05)}
+  .scoreboard tr.current-player td.col-player{color:var(--accent-yellow)}
+  .frame-shots-cell{border-bottom:none!important;padding:3px 5px!important}
+  .frame-accum-cell{border-top:1px dashed rgba(48,48,90,.5)!important;padding:3px 5px!important;
+    font-weight:700;color:var(--accent-cyan)}
+  .accum-row td{background:rgba(0,240,255,.02)}
+  .frame-shots{display:flex;justify-content:center;gap:4px}
+  .frame-shot{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
+    border-radius:var(--r-sm);font-weight:700;font-size:.7rem;background:var(--bg-input)}
+  .frame-shot.strike{background:var(--accent-magenta);color:#fff}
+  .frame-shot.spare{background:var(--accent-green);color:#000}
+</style>
+<section class="scoreboard-section">
+  <h2>Marcador</h2>
+  <div class="sb-wrap">
+    <table class="scoreboard">
+      <thead><tr id="sbHead"></tr></thead>
+      <tbody id="sbBody"></tbody>
+    </table>
+  </div>
+</section>
+
+<style>
+  .manual-controls{background:var(--bg-secondary);border:1px solid var(--border-color);
+    border-radius:var(--r-lg);padding:12px;margin-bottom:12px;text-align:center}
+  .manual-controls h3{font-size:.75rem;color:var(--text-secondary);text-transform:uppercase;
+    letter-spacing:1px;margin-bottom:10px;font-weight:700}
+  .controls-row{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:8px;flex-wrap:wrap}
+  .manual-count{font-size:2rem;font-weight:700;color:var(--accent-yellow);min-width:64px}
+  .controls-hint{font-size:.7rem;color:var(--text-muted);margin-top:6px}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:8px 18px;border:none;
+    border-radius:var(--r-md);font-family:var(--font);font-size:.9rem;font-weight:600;cursor:pointer;
+    transition:all .2s ease;text-decoration:none}
+  .btn:active{transform:scale(.97)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn-primary{background:linear-gradient(135deg,var(--accent-cyan),#0090ff);color:#000;box-shadow:var(--glow-cyan)}
+  .btn-secondary{background:var(--bg-card);color:var(--text-primary);border:1px solid var(--border-color)}
+  .btn-secondary:hover:not(:disabled){border-color:var(--accent-cyan);box-shadow:var(--glow-cyan)}
+  .btn-adjust{background:var(--bg-card);color:var(--text-primary);border:2px solid var(--border-color);
+    font-size:1.05rem;padding:10px 22px}
+  .btn-adjust:hover:not(:disabled){border-color:var(--accent-yellow);box-shadow:0 0 15px rgba(255,238,0,.3)}
+  .btn-danger{background:rgba(255,51,85,.12);color:var(--accent-red);border:1px solid var(--accent-red)}
+  .btn-danger:hover:not(:disabled){background:rgba(255,51,85,.22);box-shadow:0 0 15px rgba(255,51,85,.4)}
+</style>
+<section class="manual-controls">
+  <h3>Corrección manual</h3>
+  <div class="controls-row">
+    <button class="btn btn-adjust" id="btnMinus">− Quitar pino</button>
+    <span class="manual-count" id="manualCount">0</span>
+    <button class="btn btn-adjust" id="btnPlus">+ Agregar pino</button>
+  </div>
+  <div class="controls-row">
+    <button class="btn btn-primary" id="btnConfirm">Confirmar tiro</button>
+    <button class="btn btn-secondary" id="btnClear">Limpiar contador</button>
+    <button class="btn btn-danger" id="btnRestart">Reiniciar partida</button>
+  </div>
+  <p class="controls-hint">Ajusta los pinos derribados manualmente si la visión falla. Aquí los botones funcionan de verdad: prueba confirmar un tiro.</p>
+</section>
+
+<style>
+  .demo-controls{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;
+    background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--r-lg);
+    padding:12px;margin-bottom:16px}
+  .demo-controls span{font-size:.75rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:.12em}
+  .speed-btn.active{border-color:var(--accent-cyan);color:var(--accent-cyan);box-shadow:var(--glow-cyan)}
+</style>
+<section class="demo-controls">
+  <span>Demo</span>
+  <button class="btn btn-secondary" id="btnPlay">Pausar</button>
+  <span>Velocidad</span>
+  <button class="btn btn-secondary speed-btn active" data-speed="1">1×</button>
+  <button class="btn btn-secondary speed-btn" data-speed="2">2×</button>
+  <button class="btn btn-secondary speed-btn" data-speed="4">4×</button>
+</section>
+
+<style>
+  .countdown-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(circle at center,rgba(20,20,45,.93) 0%,rgba(10,10,26,.985) 70%);
+    backdrop-filter:blur(6px)}
+  .countdown-overlay.hidden{display:none}
+  .countdown-figure{position:relative;width:420px;max-width:92vw;padding:3px;
+    background:linear-gradient(145deg,var(--accent-cyan) 0%,var(--accent-magenta) 50%,var(--accent-cyan) 100%);
+    clip-path:polygon(50% 0%,100% 14%,100% 86%,50% 100%,0% 86%,0% 14%);
+    filter:drop-shadow(0 0 22px rgba(0,240,255,.35)) drop-shadow(0 0 40px rgba(255,0,170,.2));
+    animation:cd-pop .35s cubic-bezier(.2,1.3,.4,1)}
+  .countdown-inner{background:linear-gradient(rgba(0,240,255,.035) 1px,transparent 1px) 0 0/100% 22px,
+    linear-gradient(160deg,var(--bg-secondary),var(--bg-primary));
+    clip-path:polygon(50% 0%,100% 14%,100% 86%,50% 100%,0% 86%,0% 14%);padding:42px 28px;text-align:center}
+  .countdown-banner{display:inline-block;padding:4px 20px;border:1px solid var(--accent-cyan);
+    border-radius:var(--r-full);background:rgba(0,240,255,.08);box-shadow:var(--glow-cyan),inset 0 0 12px rgba(0,240,255,.12)}
+  .countdown-title{font-size:.8rem;font-weight:700;letter-spacing:.22em;text-transform:uppercase;color:var(--accent-cyan)}
+  .countdown-player{margin:14px 0 20px;font-size:2.2rem;font-weight:800;color:var(--text-primary);
+    text-shadow:0 0 18px rgba(255,238,0,.45)}
+  .countdown-player::before,.countdown-player::after{content:'◆';margin:0 14px;font-size:.9rem;
+    vertical-align:middle;color:var(--accent-magenta)}
+  .countdown-ring-wrap{position:relative;width:160px;height:160px;margin:0 auto}
+  .countdown-ring{width:100%;height:100%;transform:rotate(-90deg)}
+  .ring-track{fill:rgba(0,0,0,.35);stroke:var(--border-color);stroke-width:4}
+  .ring-progress{fill:none;stroke:var(--accent-cyan);stroke-width:5;stroke-linecap:round;
+    stroke-dasharray:339;filter:drop-shadow(0 0 6px currentColor)}
+  .countdown-ring-wrap.ticking .ring-progress{animation:cd-drain var(--tick,1s) linear}
+  .countdown-number{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    font-size:3.2rem;font-weight:800;color:var(--accent-cyan);text-shadow:0 0 25px currentColor;
+    animation:cd-tick .9s ease-out}
+  .countdown-ring-wrap[data-step="3"] .ring-progress,.countdown-ring-wrap[data-step="3"] .countdown-number{color:var(--accent-cyan);stroke:var(--accent-cyan)}
+  .countdown-ring-wrap[data-step="2"] .ring-progress,.countdown-ring-wrap[data-step="2"] .countdown-number{color:var(--accent-yellow);stroke:var(--accent-yellow)}
+  .countdown-ring-wrap[data-step="1"] .ring-progress,.countdown-ring-wrap[data-step="1"] .countdown-number{color:var(--accent-magenta);stroke:var(--accent-magenta)}
+  .countdown-ring-wrap[data-step="go"] .ring-progress,.countdown-ring-wrap[data-step="go"] .countdown-number{color:var(--accent-green);stroke:var(--accent-green)}
+  .countdown-ring-wrap[data-step="go"] .countdown-number{font-size:1.25rem;padding:0 8px;animation:cd-go .5s ease-out}
+  .countdown-footer{margin-top:20px;font-size:.68rem;letter-spacing:.3em;text-transform:uppercase;color:var(--text-muted)}
+  @keyframes cd-pop{from{transform:scale(.88) translateY(12px);opacity:0}to{transform:scale(1);opacity:1}}
+  @keyframes cd-drain{from{stroke-dashoffset:0}to{stroke-dashoffset:339}}
+  @keyframes cd-tick{0%{transform:scale(1.45);opacity:0}35%{transform:scale(1);opacity:1}100%{transform:scale(1);opacity:1}}
+  @keyframes cd-go{0%{transform:scale(.7);opacity:0}60%{transform:scale(1.12);opacity:1}100%{transform:scale(1);opacity:1}}
+  @media (max-width:640px){.countdown-figure{width:330px}.countdown-inner{padding:30px 16px}.countdown-ring-wrap{width:124px;height:124px}}
+</style>
+<div id="countdownOverlay" class="countdown-overlay hidden">
+  <div class="countdown-figure">
+    <div class="countdown-inner">
+      <div class="countdown-banner"><span id="cdTitle" class="countdown-title">Siguiente tiro</span></div>
+      <p id="cdPlayer" class="countdown-player">—</p>
+      <div id="cdRing" class="countdown-ring-wrap" data-step="3">
+        <svg class="countdown-ring" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="ring-track" cx="60" cy="60" r="54"></circle>
+          <circle class="ring-progress" cx="60" cy="60" r="54"></circle>
+        </svg>
+        <span id="cdNumber" class="countdown-number">5</span>
+      </div>
+      <p class="countdown-footer">Prepara tu tiro</p>
+    </div>
+  </div>
+</div>
+
+<style>
+  .about{background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--r-lg);
+    padding:16px 20px;margin-bottom:24px}
+  .about h2{font-size:1rem;color:var(--accent-cyan);margin-bottom:10px}
+  .about ul{margin:0 0 0 18px;color:var(--text-secondary);font-size:.86rem}
+  .about li{margin-bottom:6px}
+  .about code{background:var(--bg-input);padding:1px 6px;border-radius:var(--r-sm);
+    font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem;color:var(--accent-yellow)}
+</style>
+<section class="about">
+  <h2>Qué hace el sistema real</h2>
+  <ul>
+    <li>Detecta los <b>pinos de pie</b> con un modelo YOLOv8 propio y calcula los derribados por sustracción.</li>
+    <li>Confirma el tiro cuando el conteo se mantiene estable: mínimo <code>7 s</code>, ventana de estabilidad <code>2 s</code>, tope <code>20 s</code>.</li>
+    <li>Filtra el parpadeo del detector tomando el <b>valor más frecuente del último segundo</b>.</li>
+    <li>Pausa la visión entre tiros y muestra la cuenta regresiva, para no contar tiros mientras el jugador se acomoda.</li>
+    <li>Transmite el marcador por WebSocket y exporta la partida a Excel.</li>
+  </ul>
+</section>
+
+<script>
+(function () {
+  'use strict';
+
+  var PLAYERS = ['LALO', 'DIEGO'];
+  var COUNTDOWN_FROM = 5;
+  var RING_CIRC = 339;
+
+  // Duraciones base en ms; se dividen entre la velocidad elegida.
+  var T = { cdStep: 620, waiting: 700, ball: 950, settle: 1900, registered: 800 };
+
+  var els = {
+    status: document.getElementById('gameStatus'),
+    player: document.getElementById('curPlayer'),
+    frame: document.getElementById('curFrame'),
+    shot: document.getElementById('curShot'),
+    pins: document.getElementById('pinsLayer'),
+    ball: document.getElementById('ball'),
+    hudBall: document.getElementById('hudBall'),
+    hudStanding: document.getElementById('hudStanding'),
+    vision: document.getElementById('visionState'),
+    log: document.getElementById('log'),
+    sbHead: document.getElementById('sbHead'),
+    sbBody: document.getElementById('sbBody'),
+    manual: document.getElementById('manualCount'),
+    overlay: document.getElementById('countdownOverlay'),
+    cdTitle: document.getElementById('cdTitle'),
+    cdPlayer: document.getElementById('cdPlayer'),
+    cdRing: document.getElementById('cdRing'),
+    cdNumber: document.getElementById('cdNumber'),
+    play: document.getElementById('btnPlay')
+  };
+
+  // Posiciones de los 10 pinos en el viewBox de la cámara.
+  var LAYOUT = [
+    [160, 72], [136, 92], [184, 92], [112, 112], [160, 112],
+    [208, 112], [ 92, 134], [137, 134], [183, 134], [228, 134]
+  ];
+
+  var state, speed = 1, paused = false, timer = null, manual = 0;
+
+  function newState() {
+    return {
+      players: PLAYERS.map(function (n) { return { name: n, frames: [] }; }),
+      idx: 0,
+      standing: [true,true,true,true,true,true,true,true,true,true],
+      finished: false
+    };
+  }
+
+  // ── Marcador ────────────────────────────────────────────────
+  function curPlayer() { return state.players[state.idx]; }
+
+  function curFrameObj(p) {
+    var f = p.frames[p.frames.length - 1];
+    return (f && !f.done) ? f : null;
+  }
+
+  function frameNumber(p) {
+    var open = curFrameObj(p);
+    return open ? open.n : Math.min(p.frames.length + 1, 10);
+  }
+
+  function shotNumber(p) {
+    var open = curFrameObj(p);
+    return open ? open.shots.length + 1 : 1;
+  }
+
+  function remaining(p) {
+    var open = curFrameObj(p);
+    if (!open) return 10;
+    return 10 - open.shots.reduce(function (a, b) { return a + b; }, 0);
+  }
+
+  function total(p) {
+    return p.frames.reduce(function (acc, f) {
+      return acc + f.shots.reduce(function (a, b) { return a + b; }, 0);
+    }, 0);
+  }
+
+  function registerKnock(k) {
+    var p = curPlayer();
+    var f = curFrameObj(p);
+    if (!f) { f = { n: Math.min(p.frames.length + 1, 10), shots: [], done: false, strike: false, spare: false }; p.frames.push(f); }
+    f.shots.push(k);
+    if (f.shots.length === 1 && k === 10) { f.strike = true; f.done = true; }
+    else if (f.shots.length === 2) { f.spare = (f.shots[0] + k === 10); f.done = true; }
+    return f;
+  }
+
+  function advance() {
+    var before = state.idx;
+    if (state.idx < state.players.length - 1) state.idx += 1;
+    else state.idx = 0;
+    if (state.players.every(function (p) { return p.frames.length >= 10 && p.frames[9].done; })) {
+      state.finished = true;
+    }
+    return before !== state.idx;
+  }
+
+  function renderHead() {
+    var html = '<th class="col-player">Jugador</th>';
+    for (var i = 1; i <= 10; i++) html += '<th>F' + i + '</th>';
+    html += '<th class="col-total">Total</th>';
+    els.sbHead.innerHTML = html;
+  }
+
+  function cellShots(f) {
+    if (!f) return '<div class="frame-shots"><span class="frame-shot">&nbsp;</span><span class="frame-shot">&nbsp;</span></div>';
+    var a = f.shots[0], b = f.shots[1];
+    var s1 = f.strike ? '<span class="frame-shot strike">X</span>'
+                      : '<span class="frame-shot">' + (a === undefined ? '&nbsp;' : (a === 0 ? '-' : a)) + '</span>';
+    var s2 = f.strike ? '<span class="frame-shot">&nbsp;</span>'
+           : (f.spare ? '<span class="frame-shot spare">/</span>'
+           : '<span class="frame-shot">' + (b === undefined ? '&nbsp;' : (b === 0 ? '-' : b)) + '</span>');
+    return '<div class="frame-shots">' + s1 + s2 + '</div>';
+  }
+
+  function renderBoard() {
+    var html = '';
+    state.players.forEach(function (p, pi) {
+      var isCur = !state.finished && pi === state.idx;
+      var cls = isCur ? ' class="current-player"' : '';
+      var acc = 0;
+      var shotsRow = '', accRow = '';
+      for (var i = 0; i < 10; i++) {
+        var f = p.frames[i];
+        shotsRow += '<td class="frame-shots-cell">' + cellShots(f) + '</td>';
+        if (f) {
+          acc += f.shots.reduce(function (a, b) { return a + b; }, 0);
+          accRow += '<td class="frame-accum-cell">' + acc + '</td>';
+        } else {
+          accRow += '<td class="frame-accum-cell">&nbsp;</td>';
+        }
+      }
+      html += '<tr' + cls + '><td class="col-player" rowspan="2">' + p.name + '</td>' + shotsRow +
+              '<td class="col-total" rowspan="2">' + total(p) + '</td></tr>' +
+              '<tr' + (isCur ? ' class="current-player accum-row"' : ' class="accum-row"') + '>' + accRow + '</tr>';
+    });
+    els.sbBody.innerHTML = html;
+  }
+
+  // ── Cámara simulada ─────────────────────────────────────────
+  function renderPins() {
+    var out = '';
+    LAYOUT.forEach(function (pos, i) {
+      var up = state.standing[i];
+      out += '<g transform="translate(' + pos[0] + ',' + pos[1] + ')" class="' + (up ? '' : 'pin-down') + '">' +
+             '<use href="#pinShape"/>' +
+             (up ? '<rect class="pin-box" x="-9" y="-15.5" width="18" height="31" rx="2"/>' +
+                   '<text class="pin-tag" x="-9" y="-17.5">pin</text>' : '') +
+             '</g>';
+    });
+    els.pins.innerHTML = out;
+    els.hudStanding.textContent = state.standing.filter(Boolean).length;
+  }
+
+  function knockPins(k) {
+    var up = [];
+    state.standing.forEach(function (v, i) { if (v) up.push(i); });
+    for (var i = up.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = up[i]; up[i] = up[j]; up[j] = t;
+    }
+    up.slice(0, k).forEach(function (i) { state.standing[i] = false; });
+    renderPins();
+  }
+
+  function resetPins() {
+    state.standing = state.standing.map(function () { return true; });
+    renderPins();
+  }
+
+  // ── Consola ─────────────────────────────────────────────────
+  function log(text, cls) {
+    var d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = text;
+    els.log.appendChild(d);
+    while (els.log.children.length > 60) els.log.removeChild(els.log.firstChild);
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+
+  function setVision(name, label) {
+    els.vision.className = 'vision-badge vision-' + name;
+    els.vision.textContent = label;
+  }
+
+  function renderHeader() {
+    var p = curPlayer();
+    if (state.finished) {
+      els.status.textContent = 'FINALIZADA';
+      els.player.textContent = '—';
+      els.frame.textContent = '—';
+      els.shot.textContent = '—';
+      return;
+    }
+    els.status.textContent = 'EN CURSO';
+    els.player.textContent = p.name;
+    els.frame.textContent = frameNumber(p);
+    els.shot.textContent = shotNumber(p);
+  }
+
+  // ── Secuencia ───────────────────────────────────────────────
+  function wait(ms, next) {
+    timer = setTimeout(function () {
+      timer = null;
+      if (!paused) next();
+      else pendingStep = next;
+    }, ms / speed);
+  }
+
+  var pendingStep = null;
+
+  function runCountdown(title, name, done) {
+    els.cdTitle.textContent = title;
+    els.cdPlayer.textContent = name;
+    els.overlay.classList.remove('hidden');
+    var n = COUNTDOWN_FROM;
+
+    function paint(step) {
+      els.cdNumber.textContent = (step === 'go') ? '¡Comienza!' : step;
+      els.cdRing.dataset.step = (step === 'go') ? 'go' : String(Math.min(step, 3));
+      els.cdRing.style.setProperty('--tick', (T.cdStep / speed) + 'ms');
+      els.cdRing.classList.remove('ticking');
+      void els.cdRing.offsetWidth;
+      if (step !== 'go') els.cdRing.classList.add('ticking');
+    }
+
+    function tick() {
+      if (n > 0) { paint(n); n -= 1; wait(T.cdStep, tick); }
+      else if (n === 0) { paint('go'); n -= 1; wait(T.cdStep, tick); }
+      else { els.overlay.classList.add('hidden'); done(); }
+    }
+    tick();
+  }
+
+  function shotCycle() {
+    if (state.finished) { finishGame(); return; }
+    renderHeader();
+    renderBoard();
+
+    var p = curPlayer();
+    var rem = remaining(p);
+    if (shotNumber(p) === 1) resetPins();
+
+    setVision('WAITING', 'ESPERANDO');
+    wait(T.waiting, function () {
+      setVision('BALL_DETECTED', 'BOLA DETECTADA');
+      els.hudBall.textContent = 'BOLA: SI';
+      els.hudBall.className = 'ball-yes';
+      els.ball.classList.add('rolling');
+      els.ball.style.transition = 'cy ' + (T.ball / speed) + 'ms linear, r ' + (T.ball / speed) + 'ms linear';
+      els.ball.setAttribute('cy', '112');
+      els.ball.setAttribute('r', '7');
+      log('🎱 Bola detectada en el carril');
+
+      wait(T.ball, function () {
+        els.ball.classList.remove('rolling');
+        els.ball.style.transition = 'none';
+        els.ball.setAttribute('cy', '195');
+        els.ball.setAttribute('r', '11');
+        els.hudBall.textContent = 'BOLA: NO';
+        els.hudBall.className = 'ball-no';
+
+        var knocked = pickKnock(rem);
+        knockPins(knocked);
+        log('⏳ Pinos asentándose...');
+
+        var t0 = Date.now(), shown = -1;
+        function settleTick() {
+          var frac = Math.min(1, (Date.now() - t0) / (T.settle / speed));
+          var secs = Math.floor(frac * 7);
+          if (secs !== shown) {
+            shown = secs;
+            setVision('SETTLING', secs < 7 ? 'ESTABILIZANDO ' + secs + '/7 s' : 'ESTABILIZANDO · CONFIRMANDO');
+          }
+          if (frac < 1 && !paused) requestAnimationFrame(settleTick);
+        }
+        requestAnimationFrame(settleTick);
+
+        wait(T.settle, function () {
+          var standing = state.standing.filter(Boolean).length;
+          setVision('SHOT_REGISTERED', 'TIRO REGISTRADO');
+          log('🎯 Tiro registrado: ' + knocked + ' pinos derribados (de pie: ' + standing +
+              ', quedaban: ' + rem + ', estable a los 7.0s)', 'ok');
+          applyShot(knocked);
+          wait(T.registered, shotCycle);
+        });
+      });
+    });
+  }
+
+  function pickKnock(rem) {
+    var r = Math.random();
+    if (rem === 10) {
+      if (r < 0.28) return 10;
+      if (r < 0.55) return 9;
+      if (r < 0.80) return 7 + Math.floor(Math.random() * 2);
+      return 3 + Math.floor(Math.random() * 4);
+    }
+    if (r < 0.45) return rem;
+    return Math.floor(Math.random() * (rem + 1));
+  }
+
+  function applyShot(knocked) {
+    var p = curPlayer();
+    var f = registerKnock(knocked);
+    if (f.strike) log('🔥 ¡CHUZA! ' + p.name + ' - Frame ' + f.n, 'warn');
+    else if (f.spare) log('✨ ¡SPARE! ' + p.name + ' - Frame ' + f.n, 'warn');
+    log('📊 Excel → ' + p.name + ' | F' + f.n + ' T' + f.shots.length + ' | ' + knocked +
+        ' pinos | Acum: ' + total(p), 'info');
+
+    var nextTitle = 'Siguiente tiro';
+    var changed = false;
+    if (f.done) {
+      changed = advance();
+      nextTitle = changed ? 'Turno de' : 'Siguiente ronda';
+    }
+    renderBoard();
+    renderHeader();
+
+    if (state.finished) { finishGame(); return; }
+    log('✅ Listo para el siguiente tiro');
+    var upcoming = curPlayer();
+    if (f.done && !changed) resetPins();
+    pendingCountdown = { title: nextTitle, name: upcoming.name };
+  }
+
+  var pendingCountdown = null;
+
+  // Envuelve shotCycle para que la cuenta regresiva salga antes de cada tiro.
+  var rawShotCycle = shotCycle;
+  shotCycle = function () {
+    if (state.finished) { finishGame(); return; }
+    var p = curPlayer();
+    var info = pendingCountdown || { title: 'Turno de', name: p.name };
+    pendingCountdown = null;
+    runCountdown(info.title, info.name, rawShotCycle);
+  };
+
+  function finishGame() {
+    state.finished = true;
+    els.overlay.classList.add('hidden');
+    setVision('SHOT_REGISTERED', 'PARTIDA TERMINADA');
+    renderHeader();
+    renderBoard();
+    var best = state.players.slice().sort(function (a, b) { return total(b) - total(a); })[0];
+    log('🏁 Partida terminada — gana ' + best.name + ' con ' + total(best) + ' puntos', 'ok');
+    wait(2600, restart);
+  }
+
+  // ── Controles ───────────────────────────────────────────────
+  function setManual(v) {
+    manual = Math.max(0, Math.min(10, v));
+    els.manual.textContent = manual;
+  }
+
+  function restart() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    pendingStep = null;
+    pendingCountdown = null;
+    state = newState();
+    setManual(0);
+    els.log.innerHTML = '';
+    els.overlay.classList.add('hidden');
+    renderPins();
+    renderHeader();
+    renderBoard();
+    log('🎮 Nueva partida creada | Equipo: Centro Deportivo Veracruzano | Jugadores: 2', 'info');
+    shotCycle();
+  }
+
+  document.getElementById('btnPlus').addEventListener('click', function () { setManual(manual + 1); });
+  document.getElementById('btnMinus').addEventListener('click', function () { setManual(manual - 1); });
+  document.getElementById('btnClear').addEventListener('click', function () { setManual(0); });
+  document.getElementById('btnRestart').addEventListener('click', restart);
+
+  document.getElementById('btnConfirm').addEventListener('click', function () {
+    if (state.finished) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    pendingStep = null;
+    els.overlay.classList.add('hidden');
+    var p = curPlayer();
+    var k = Math.min(manual, remaining(p));
+    if (shotNumber(p) === 1) resetPins();
+    knockPins(k);
+    setVision('SHOT_REGISTERED', 'TIRO REGISTRADO');
+    log('🔧 Tiro forzado manualmente: ' + k + ' pinos derribados', 'warn');
+    applyShot(k);
+    setManual(0);
+    if (!state.finished) wait(T.registered, shotCycle);
+  });
+
+  els.play.addEventListener('click', function () {
+    paused = !paused;
+    els.play.textContent = paused ? 'Reanudar' : 'Pausar';
+    if (!paused && pendingStep) { var s = pendingStep; pendingStep = null; s(); }
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.speed-btn'), function (b) {
+    b.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('.speed-btn'), function (x) { x.classList.remove('active'); });
+      b.classList.add('active');
+      speed = Number(b.dataset.speed);
+    });
+  });
+
+  renderHead();
+  restart();
+})();
+</script>
+</body>
+</html>
