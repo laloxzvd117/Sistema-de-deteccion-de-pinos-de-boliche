@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Union
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -81,6 +81,16 @@ app: FastAPI = FastAPI(
     description="Scorekeeper automatico con vision por computadora",
     version="1.0.0",
 )
+
+
+@app.middleware("http")
+async def no_cache_static(request: Request, call_next):
+    """Evita que el navegador cachee style.css y game.js durante el desarrollo."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static"):
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/exports", StaticFiles(directory=str(EXPORTS_DIR)), name="exports")
