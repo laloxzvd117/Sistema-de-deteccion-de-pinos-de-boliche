@@ -239,16 +239,4 @@ Variables ajustables en el código:
 - `main.py` incluye un middleware que envía `Cache-Control: no-store` en `/static`, así que basta con recargar
 - Si aun así persiste, fuerza la recarga con `Ctrl+Shift+R`
  
----
- 
-## Autor
- 
-**Eduardo** — Instituto Tecnológico de México, campus Veracruz
-Proyecto académico de Ingeniería en Sistemas Computacionales
- 
----
- 
-## Licencia
- 
-Uso académico. Modelo y dataset propiedad del autor.
- 
+
