@@ -8,6 +8,26 @@
 </head>
 <body class="page-game">
 
+    <!-- Overlay de aviso + cuenta regresiva entre tiros -->
+    <div id="countdownOverlay" class="countdown-overlay hidden">
+        <div class="countdown-figure">
+            <div class="countdown-inner">
+                <div class="countdown-banner">
+                    <span id="countdownTitle" class="countdown-title">Siguiente turno</span>
+                </div>
+                <p id="countdownPlayer" class="countdown-player">—</p>
+                <div id="countdownRing" class="countdown-ring-wrap" data-step="3">
+                    <svg class="countdown-ring" viewBox="0 0 120 120" aria-hidden="true">
+                        <circle class="ring-track" cx="60" cy="60" r="54"></circle>
+                        <circle class="ring-progress" cx="60" cy="60" r="54"></circle>
+                    </svg>
+                    <span id="countdownNumber" class="countdown-number">3</span>
+                </div>
+                <p class="countdown-footer">Prepara tu tiro</p>
+            </div>
+        </div>
+    </div>
+
     <!-- Header con estado actual -->
     <header class="game-header">
         <div class="game-info">
@@ -89,7 +109,10 @@
                 ✅ Confirmar Tiro
             </button>
             <button class="btn btn-secondary" id="btnReset" onclick="resetManual()">
-                🔄 Reset
+                🧹 Limpiar contador
+            </button>
+            <button class="btn btn-danger" id="btnRestart" onclick="restartGame()">
+                ♻️ Reiniciar partida
             </button>
         </div>
         <p class="controls-hint">
