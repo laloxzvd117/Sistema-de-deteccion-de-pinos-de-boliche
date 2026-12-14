@@ -21,10 +21,13 @@ import numpy as np
 from game.logic import GameLogic
 from storage.excel_writer import ExcelWriter
 from vision.camera import CameraStream
-from vision.detector import BowlingDetector
+try:
+    from vision.detector_onnx import BowlingDetector
+except ImportError:
+    from vision.detector import BowlingDetector
 from vision.shot_state import PinValidator, ShotStateMachine
 
-PROCESS_INTERVAL: float = 0.02
+PROCESS_INTERVAL: float = 0.066  # ~15 FPS (suficiente para boliche, amigable con 2 carriles)
 BALL_WINDOW: int = 5
 BALL_MIN_HITS: int = 3
 
