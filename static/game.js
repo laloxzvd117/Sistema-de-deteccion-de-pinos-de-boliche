@@ -1,525 +1,715 @@
-"""
-Escritor y exportador de archivos Excel para el sistema de boliche.
-
-Formato tipo marcador tradicional: una fila por jugador con 10 frames,
-cada frame con sus tiros (X / número) y acumulado debajo.
-"""
-
-from datetime import datetime
-from pathlib import Path
-from typing import Optional, Tuple
-
-from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-
-from game.logic import compute_frame_scores
-from game.models import Frame, Game
-
-
-AZUL_FUERTE = "2F5496"
-AZUL_CLARO = "4A90D9"
-BLANCO = "FFFFFF"
-VERDE_GANADOR = "90EE90"
-GRIS_BORDE = "808080"
-
-
-class ExcelWriter:
-    """Gestor de archivos Excel con formato de marcador de boliche."""
-
-    def __init__(self, exports_dir: str = "exports") -> None:
-        self.exports_dir: Path = Path(exports_dir)
-        self.exports_dir.mkdir(exist_ok=True)
-        self.current_file: Optional[Path] = None
-        self.workbook: Optional[Workbook] = None
-
-    # ──────────────────────────────────────────────────────────
-    # Inicialización
-    # ──────────────────────────────────────────────────────────
-
-    def start_game_file(self, game: Game) -> Path:
-        """Crea el archivo Excel para una nueva partida."""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_team = "".join(
-            c if c.isalnum() or c in (" ", "-", "_") else ""
-            for c in game.team_name
-        ).strip().replace(" ", "_")
-        filename = f"partida_{timestamp}_{safe_team}.xlsx"
-        filepath = self.exports_dir / filename
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Marcador"
-
-        self._init_scoreboard(ws, game)
-
-        # Hoja de detalle como respaldo tiro por tiro
-        ws_det = wb.create_sheet("Detalle")
-        self._write_detail_headers(ws_det)
-
-        wb.save(filepath)
-        self.current_file = filepath
-        self.workbook = wb
-
-        print(f"📊 Archivo Excel creado: {filepath}")
-        return filepath
-
-    # ──────────────────────────────────────────────────────────
-    # Marcador
-    # ──────────────────────────────────────────────────────────
-
-    def _init_scoreboard(self, ws, game: Game) -> None:
-        """Dibuja la estructura del marcador vacía."""
-        ws["B2"] = "NÚMERO DE JUGADORES ►"
-        ws["B2"].font = Font(bold=True, size=11)
-        ws["B2"].alignment = Alignment(horizontal="right", vertical="center")
-        ws["C2"] = len(game.players)
-        ws["C2"].font = Font(bold=True, size=12)
-        ws["C2"].alignment = Alignment(horizontal="center", vertical="center")
-
-        ws.row_dimensions[2].height = 22
-        ws.column_dimensions["A"].width = 3
-        ws.column_dimensions["B"].width = 18
-
-        # Frames 1-10: dos columnas por frame + 2 para el 10 (3 celdas)
-        col = 3
-        for frame_num in range(1, 11):
-            ancho = 3 if frame_num == 10 else 2
-            for offset in range(ancho):
-                letra = get_column_letter(col + offset)
-                ws.column_dimensions[letra].width = 5
-            col += ancho
-
-        # Columna TOTAL
-        ws.column_dimensions[get_column_letter(col)].width = 9
-
-        # Pintar cada jugador
-        for idx, player in enumerate(game.players):
-            self._draw_player_row(ws, player, idx, game)
-
-    def _player_row_start(self, idx: int) -> int:
-        """Primera fila del bloque del jugador idx (0-based)."""
-        return 4 + idx * 4
-
-    def _draw_player_row(self, ws, player, idx: int, game: Game) -> None:
-        """Pinta la fila completa del jugador: header + tiros + acumulado."""
-        fila = self._player_row_start(idx)
-
-        # Celda del nombre: dos filas, con fondo azul
-        etiqueta = self._player_label(player, game)
-        ws.cell(row=fila, column=2, value=f"LÍNEA {idx + 1}").font = Font(
-            bold=True, color=BLANCO, size=11
-        )
-        ws.cell(row=fila, column=2).fill = PatternFill(
-            "solid", fgColor=AZUL_FUERTE
-        )
-        ws.cell(row=fila, column=2).alignment = Alignment(
-            horizontal="center", vertical="center"
-        )
-        ws.cell(row=fila, column=2).border = self._borde_grueso()
-
-        ws.cell(row=fila + 1, column=2, value=etiqueta).font = Font(
-            bold=True, color=BLANCO, size=11
-        )
-        ws.cell(row=fila + 1, column=2).fill = PatternFill(
-            "solid", fgColor=AZUL_CLARO
-        )
-        ws.cell(row=fila + 1, column=2).alignment = Alignment(
-            horizontal="center", vertical="center"
-        )
-        ws.cell(row=fila + 1, column=2).border = self._borde_grueso()
-        ws.merge_cells(
-            start_row=fila + 1, start_column=2,
-            end_row=fila + 2, end_column=2,
-        )
-
-        # Encabezados 1-10 en la fila superior
-        col = 3
-        for frame_num in range(1, 11):
-            ancho = 3 if frame_num == 10 else 2
-            celda = ws.cell(row=fila, column=col, value=frame_num)
-            celda.font = Font(bold=True, color=BLANCO, size=11)
-            celda.fill = PatternFill("solid", fgColor=AZUL_CLARO)
-            celda.alignment = Alignment(horizontal="center", vertical="center")
-            celda.border = self._borde_grueso()
-            if ancho > 1:
-                ws.merge_cells(
-                    start_row=fila, start_column=col,
-                    end_row=fila, end_column=col + ancho - 1,
-                )
-                for off in range(1, ancho):
-                    ws.cell(row=fila, column=col + off).border = self._borde_grueso()
-            col += ancho
-
-        # Columna TOTAL
-        total_col = col
-        total_cell = ws.cell(row=fila, column=total_col, value="TOTAL")
-        total_cell.font = Font(bold=True, color=BLANCO, size=11)
-        total_cell.fill = PatternFill("solid", fgColor=AZUL_FUERTE)
-        total_cell.alignment = Alignment(horizontal="center", vertical="center")
-        total_cell.border = self._borde_grueso()
-        ws.merge_cells(
-            start_row=fila, start_column=total_col,
-            end_row=fila, end_column=total_col,
-        )
-        # Celda grande del total (combinar 2 filas)
-        ws.merge_cells(
-            start_row=fila + 1, start_column=total_col,
-            end_row=fila + 2, end_column=total_col,
-        )
-        ws.cell(row=fila + 1, column=total_col).alignment = Alignment(
-            horizontal="center", vertical="center"
-        )
-        ws.cell(row=fila + 1, column=total_col).font = Font(bold=True, size=14)
-        for r in (fila + 1, fila + 2):
-            ws.cell(row=r, column=total_col).border = self._borde_grueso()
-
-        # Dejar las celdas de tiros y acumulados vacías pero con bordes
-        col = 3
-        for frame_num in range(1, 11):
-            ancho = 3 if frame_num == 10 else 2
-            for off in range(ancho):
-                tiro_cell = ws.cell(row=fila + 1, column=col + off)
-                tiro_cell.alignment = Alignment(
-                    horizontal="center", vertical="center"
-                )
-                tiro_cell.font = Font(bold=True, size=11)
-                tiro_cell.border = self._borde_fino()
-
-            acum_cell = ws.cell(row=fila + 2, column=col)
-            acum_cell.alignment = Alignment(
-                horizontal="center", vertical="center"
-            )
-            acum_cell.font = Font(size=11)
-            acum_cell.border = self._borde_fino()
-            if ancho > 1:
-                ws.merge_cells(
-                    start_row=fila + 2, start_column=col,
-                    end_row=fila + 2, end_column=col + ancho - 1,
-                )
-                for off in range(1, ancho):
-                    ws.cell(row=fila + 2, column=col + off).border = self._borde_fino()
-            col += ancho
-
-        ws.row_dimensions[fila].height = 20
-        ws.row_dimensions[fila + 1].height = 24
-        ws.row_dimensions[fila + 2].height = 20
-
-    # ──────────────────────────────────────────────────────────
-    # Escritura de tiros
-    # ──────────────────────────────────────────────────────────
-
-    def write_shot(
-        self,
-        game: Game,
-        player_name: str,
-        frame_number: int,
-        shot_number: int,
-        knocked: int,
-        player_id: Optional[int] = None,
-    ) -> None:
-        """Actualiza el marcador con el tiro recién registrado."""
-        if self.current_file is None or not self.current_file.exists():
-            self.start_game_file(game)
-
-        wb = load_workbook(self.current_file)
-        ws = wb["Marcador"]
-
-        # Localizar jugador
-        if player_id is not None:
-            player = next(
-                (p for p in game.players if p.player_id == player_id),
-                None,
-            )
-        else:
-            player = next(
-                (p for p in game.players if p.name == player_name),
-                None,
-            )
-
-        if player is None:
-            wb.save(self.current_file)
-            return
-
-        idx = game.players.index(player)
-        self._refresh_player_row(ws, player, idx, game)
-
-        # Detalle
-        self._write_detail_row(
-            wb, game, player, frame_number, shot_number, knocked,
-        )
-
-        wb.save(self.current_file)
-        self.workbook = wb
-
-        etiqueta = self._player_label(player, game)
-        acumulado = player.total_score
-        print(
-            f"📝 Excel ← {etiqueta} | F{frame_number} T{shot_number} "
-            f"| {knocked} pinos | Acum: {acumulado}"
-        )
-
-    def _refresh_player_row(self, ws, player, idx: int, game: Game) -> None:
-        """Vuelve a pintar los tiros y acumulados oficiales del jugador."""
-        fila = self._player_row_start(idx)
-        col = 3
-
-        # Acumulados oficiales (None = bono pendiente).
-        acumulados = compute_frame_scores(player.frames)
-
-        for frame_num in range(1, 11):
-            ancho = 3 if frame_num == 10 else 2
-            frame = (
-                player.frames[frame_num - 1]
-                if frame_num - 1 < len(player.frames)
-                else None
-            )
-
-            # Limpiar celdas del frame
-            for off in range(ancho):
-                ws.cell(row=fila + 1, column=col + off, value=None)
-
-            if frame is not None:
-                simbolos = self._frame_symbols(frame, frame_num)
-                for off, simbolo in enumerate(simbolos[:ancho]):
-                    ws.cell(row=fila + 1, column=col + off, value=simbolo)
-
-                acum = acumulados[frame_num - 1]
-                # Un acumulado None (bono pendiente) se deja en blanco.
-                ws.cell(row=fila + 2, column=col, value=acum)
-            else:
-                ws.cell(row=fila + 2, column=col, value=None)
-
-            col += ancho
-
-        # Total general
-        ws.cell(row=fila + 1, column=col, value=player.total_score)
-
-    @staticmethod
-    def _frame_symbols(frame: Frame, frame_num: int) -> list:
-        """
-        Devuelve los símbolos a mostrar en las celdas del frame.
-
-        Frames 1-9: hasta 2 símbolos (X cierra el frame).
-        Frame 10: hasta 3 símbolos; los pinos se reponen tras un
-        strike o spare, así que un spare se mide contra el tiro previo.
-        """
-        if not frame.shots:
-            return []
-
-        if frame_num < 10:
-            simbolos = []
-            s1 = frame.shots[0].pins_knocked
-            if s1 == 10:
-                return ["X", ""]  # strike cierra el frame
-            simbolos.append("-" if s1 == 0 else str(s1))
-            if len(frame.shots) >= 2:
-                s2 = frame.shots[1].pins_knocked
-                if s1 + s2 == 10:
-                    simbolos.append("/")
-                elif s2 == 0:
-                    simbolos.append("-")
-                else:
-                    simbolos.append(str(s2))
-            return simbolos
-
-        # Frame 10: cada tiro se evalúa contra los pinos de pie que tenía.
-        simbolos = []
-        standing = 10
-        for i, shot in enumerate(frame.shots):
-            p = shot.pins_knocked
-            if p == 10 and standing == 10:
-                simbolos.append("X")
-                standing = 10  # se reponen
-            elif p == standing:
-                simbolos.append("/")  # spare: completó los de pie
-                standing = 10  # se reponen
-            elif p == 0:
-                simbolos.append("-")
-                standing -= p
-            else:
-                simbolos.append(str(p))
-                standing -= p
-            # Si no se completó el set, el siguiente tiro ve lo que queda.
-            if simbolos[-1] not in ("X", "/"):
-                if standing <= 0:
-                    standing = 10
-        return simbolos
-
-    # ──────────────────────────────────────────────────────────
-    # Rehacer último tiro
-    # ──────────────────────────────────────────────────────────
-
-    def undo_shot(
-        self,
-        game: Game,
-        player_id: int,
-        frame_number: int,
-        shot_number: int,
-        pins: int,
-    ) -> None:
-        """
-        Refleja en el Excel que se rehízo un tiro.
-
-        - Vuelve a pintar la fila del jugador afectado (los tiros ya
-          no están en memoria, así que las celdas quedan en blanco
-          automáticamente).
-        - Deja constancia en la hoja "Detalle" con una fila marcada
-          como UNDO.
-        """
-        if self.current_file is None or not self.current_file.exists():
-            return
-
-        wb = load_workbook(self.current_file)
-        ws = wb["Marcador"]
-
-        player = next(
-            (p for p in game.players if p.player_id == player_id), None,
-        )
-        if player is None:
-            wb.save(self.current_file)
-            return
-
-        idx = game.players.index(player)
-        self._refresh_player_row(ws, player, idx, game)
-
-        # Dejar constancia en Detalle
-        if "Detalle" not in wb.sheetnames:
-            ws_det = wb.create_sheet("Detalle")
-            self._write_detail_headers(ws_det)
-        ws_det = wb["Detalle"]
-        row = ws_det.max_row + 1
-        data = [
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            game.game_id,
-            game.team_name,
-            self._player_label(player, game),
-            frame_number,
-            shot_number,
-            f"UNDO (-{pins})",
-            player.total_score,
-        ]
-        for col_idx, value in enumerate(data, start=1):
-            cell = ws_det.cell(row=row, column=col_idx, value=value)
-            cell.alignment = Alignment(horizontal="center")
-            cell.font = Font(italic=True, color="B00020")
-
-        wb.save(self.current_file)
-        self.workbook = wb
-
-        print(
-            f"↩️  Excel: tiro deshecho en {self._player_label(player, game)} "
-            f"F{frame_number}T{shot_number} ({pins} pinos)"
-        )
-
-    # ──────────────────────────────────────────────────────────
-    # Hoja de detalle (respaldo)
-    # ──────────────────────────────────────────────────────────
-
-    def _write_detail_headers(self, ws) -> None:
-        headers = [
-            "Fecha", "Partida", "Equipo", "Jugador",
-            "Frame", "Tiro", "Pinos", "Acumulado",
-        ]
-        header_font = Font(bold=True, color=BLANCO)
-        header_fill = PatternFill("solid", fgColor=AZUL_FUERTE)
-        for col_idx, h in enumerate(headers, start=1):
-            cell = ws.cell(row=1, column=col_idx, value=h)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center")
-        for col in range(1, 9):
-            ws.column_dimensions[get_column_letter(col)].width = 15
-
-    def _write_detail_row(
-        self, wb, game: Game, player, frame_number: int,
-        shot_number: int, knocked: int,
-    ) -> None:
-        if "Detalle" not in wb.sheetnames:
-            ws = wb.create_sheet("Detalle")
-            self._write_detail_headers(ws)
-        ws = wb["Detalle"]
-        row = ws.max_row + 1
-        data = [
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            game.game_id,
-            game.team_name,
-            self._player_label(player, game),
-            frame_number,
-            shot_number,
-            knocked,
-            player.total_score,
-        ]
-        for col_idx, value in enumerate(data, start=1):
-            cell = ws.cell(row=row, column=col_idx, value=value)
-            cell.alignment = Alignment(horizontal="center")
-
-    # ──────────────────────────────────────────────────────────
-    # Exportación final
-    # ──────────────────────────────────────────────────────────
-
-    def export_summary(self, game: Game) -> Path:
-        """Resalta al ganador en el marcador y agrega metadata al final."""
-        if self.current_file is None:
-            self.start_game_file(game)
-
-        wb = load_workbook(self.current_file)
-        ws = wb["Marcador"]
-
-        # Refrescar todas las filas por si quedó algo pendiente
-        for idx, player in enumerate(game.players):
-            self._refresh_player_row(ws, player, idx, game)
-
-        # Resaltar ganador
-        winner = game.winner
-        if winner:
-            idx = game.players.index(winner)
-            fila = self._player_row_start(idx)
-            total_col = 3 + 2 * 9 + 3  # última columna (frame 10 ocupa 3)
-            for r in (fila + 1, fila + 2):
-                cell = ws.cell(row=r, column=total_col)
-                cell.font = Font(bold=True, size=14, color="006400")
-                cell.fill = PatternFill("solid", fgColor=VERDE_GANADOR)
-
-        # Metadata debajo del marcador
-        meta_row = self._player_row_start(len(game.players)) + 2
-        for i, (label, value) in enumerate([
-            ("Partida:", game.game_id),
-            ("Equipo:", game.team_name),
-            ("Inicio:", game.started_at or "N/A"),
-            ("Fin:", game.finished_at or "N/A"),
-        ]):
-            ws.cell(row=meta_row + i, column=2, value=label).font = Font(bold=True)
-            ws.cell(row=meta_row + i, column=3, value=value)
-
-        wb.save(self.current_file)
-        self.workbook = wb
-
-        print(f"📊 Resumen exportado: {self.current_file}")
-        return self.current_file
-
-    # ──────────────────────────────────────────────────────────
-    # Utilidades
-    # ──────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _player_label(player, game: Game) -> str:
-        repetido = sum(1 for p in game.players if p.name == player.name) > 1
-        if repetido:
-            return f"{player.name} #{player.player_id + 1}"
-        return player.name
-
-    @staticmethod
-    def _borde_grueso() -> Border:
-        linea = Side(style="medium", color=GRIS_BORDE)
-        return Border(left=linea, right=linea, top=linea, bottom=linea)
-
-    @staticmethod
-    def _borde_fino() -> Border:
-        linea = Side(style="thin", color=GRIS_BORDE)
-        return Border(left=linea, right=linea, top=linea, bottom=linea)
-
-    def close(self) -> None:
-        if self.workbook:
-            self.workbook.close()
-            self.workbook = None
+/**
+ * game.js - Lógica del frontend para la página de juego en vivo.
+ *
+ * Responsabilidades:
+ *  - Conectar/desconectar WebSocket con reconexión automática
+ *  - Actualizar el marcador (scoreboard) en tiempo real
+ *  - Mostrar jugador/frame/tiro actual
+ *  - Manejar botones de corrección manual
+ *  - Actualizar indicador de estado de visión
+ */
+
+// ──────────────────────────────────────────────
+// Estado global del frontend
+// ──────────────────────────────────────────────
+let ws = null;
+let wsReconnectDelay = 1000; // ms
+let wsMaxReconnectDelay = 30000;
+let manualPins = 0; // Valor ajustado manualmente
+let currentScoreboard = null;
+
+// ──────────────────────────────────────────────
+// Referencias DOM
+// ──────────────────────────────────────────────
+const els = {
+    teamName:      document.getElementById('teamName'),
+    gameStatus:    document.getElementById('gameStatus'),
+    currentPlayer: document.getElementById('currentPlayer'),
+    currentFrame:  document.getElementById('currentFrame'),
+    currentShot:   document.getElementById('currentShot'),
+    visionState:   document.getElementById('visionState'),
+    scoreboardBody: document.getElementById('scoreboardBody'),
+    manualCount:   document.getElementById('manualCount'),
+    wsStatus:      document.getElementById('wsStatus'),
+    btnMinus:      document.getElementById('btnMinus'),
+    btnPlus:       document.getElementById('btnPlus'),
+    btnConfirm:    document.getElementById('btnConfirm'),
+    btnReset:      document.getElementById('btnReset'),
+    btnUndo:       document.getElementById('btnUndo'),
+    btnRestart:    document.getElementById('btnRestart'),
+    btnPause:      document.getElementById('btnPause'),
+    countdownOverlay: document.getElementById('countdownOverlay'),
+    countdownTitle:   document.getElementById('countdownTitle'),
+    countdownPlayer:  document.getElementById('countdownPlayer'),
+    countdownNumber:  document.getElementById('countdownNumber'),
+    countdownRing:    document.getElementById('countdownRing'),
+};
+
+// Segundos de la cuenta regresiva antes de cada tiro. Súbelo a 8 si
+// los jugadores necesitan más tiempo para acomodarse en el carril.
+const COUNTDOWN_SECONDS = 5;
+
+// Evita que dos cuentas regresivas corran a la vez.
+let countdownRunning = false;
+
+// Estado de pausa manual (lo mantiene sincronizado el backend).
+let manualPaused = false;
+
+// Traduce los estados del juego que vienen del backend al español
+// para mostrarlos en el header.
+const GAME_STATUS_LABELS = {
+    'NOT_STARTED': 'NO INICIADA',
+    'IN_PROGRESS': 'EN CURSO',
+    'FINISHED':    'FINALIZADA',
+    'PAUSED':      'EN PAUSA',
+};
+
+// ──────────────────────────────────────────────
+// WebSocket
+// ──────────────────────────────────────────────
+
+/**
+ * Inicia la conexión WebSocket con reconexión automática.
+ */
+function connectWebSocket() {
+    updateWsStatus('connecting', '🔄 Conectando...');
+
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${protocol}//${location.host}/ws`;
+
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+        console.log('✅ WebSocket conectado');
+        updateWsStatus('connected', '✅ En vivo');
+        wsReconnectDelay = 1000; // Reset delay
+
+        // Solicitar scoreboard inicial
+        ws.send(JSON.stringify({ type: 'get_scoreboard' }));
+        // Pedir el turno actual para lanzar la primera cuenta regresiva.
+        requestInitialTurn();
+        // Sincronizar el botón de pausa con el estado real del backend.
+        syncPauseState();
+    };
+
+    ws.onmessage = (event) => {
+        try {
+            const msg = JSON.parse(event.data);
+            handleWsMessage(msg);
+        } catch (e) {
+            console.error('Error parseando mensaje WS:', e);
+        }
+    };
+
+    ws.onclose = () => {
+        console.log('⚠️ WebSocket desconectado');
+        updateWsStatus('disconnected', '❌ Desconectado');
+        scheduleReconnect();
+    };
+
+    ws.onerror = (err) => {
+        console.error('Error WebSocket:', err);
+        ws.close();
+    };
+}
+
+/**
+ * Programa la reconexión con backoff exponencial.
+ */
+function scheduleReconnect() {
+    console.log(`🔄 Reconectando en ${wsReconnectDelay / 1000}s...`);
+    setTimeout(() => {
+        wsReconnectDelay = Math.min(wsReconnectDelay * 2, wsMaxReconnectDelay);
+        connectWebSocket();
+    }, wsReconnectDelay);
+}
+
+/**
+ * Maneja los mensajes recibidos por WebSocket.
+ */
+function handleWsMessage(msg) {
+    switch (msg.type) {
+        case 'scoreboard':
+            currentScoreboard = msg.data;
+            updateScoreboard(msg.data);
+            updateStatus(msg.data);
+            break;
+
+        case 'vision_state':
+            updateVisionState(msg.data.state, msg.data);
+            break;
+
+        case 'turn':
+            handleTurn(msg.data);
+            break;
+
+        case 'pause_state':
+            applyPauseState(msg.data.paused);
+            break;
+
+        case 'pong':
+            // Heartbeat, no action needed
+            break;
+
+        case 'error':
+            console.error('Error del servidor:', msg.message);
+            break;
+
+        default:
+            console.warn('Tipo de mensaje desconocido:', msg.type);
+    }
+}
+
+/**
+ * Envía un mensaje ping al servidor.
+ */
+function sendPing() {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+            type: 'ping',
+            timestamp: Date.now(),
+        }));
+    }
+}
+
+// Ping cada 30 segundos para mantener la conexión viva
+setInterval(sendPing, 30000);
+
+// ──────────────────────────────────────────────
+// Actualización del Scoreboard
+// ──────────────────────────────────────────────
+
+/**
+ * Actualiza la tabla de puntajes con los datos recibidos.
+ */
+function updateScoreboard(data) {
+    if (!data || data.status === 'no_game') {
+        els.scoreboardBody.innerHTML = `
+            <tr>
+                <td colspan="12" style="text-align:center; padding: 2rem; color: var(--text-muted);">
+                    No hay partida activa. Ve a <a href="/setup">Setup</a> para iniciar.
+                </td>
+            </tr>`;
+        return;
+    }
+
+    const tbody = els.scoreboardBody;
+    tbody.innerHTML = '';
+
+    data.players.forEach((player) => {
+        // --- FILA 1: Nombre + tiros individuales por frame ---
+        const shotsRow = document.createElement('tr');
+        if (player.is_current) shotsRow.classList.add('current-player');
+
+        const nameCell = document.createElement('td');
+        nameCell.className = 'col-player';
+        nameCell.rowSpan = 2;
+        nameCell.textContent = player.name;
+        shotsRow.appendChild(nameCell);
+
+        for (let i = 0; i < 10; i++) {
+            const td = document.createElement('td');
+            td.className = 'frame-shots-cell';
+            const isTenth = i === 9;
+            const frame = player.frames[i];
+            if (frame) {
+                td.innerHTML = buildShotsRow(frame, isTenth);
+            } else {
+                td.innerHTML = emptyShotsRow(isTenth);
+            }
+            shotsRow.appendChild(td);
+        }
+
+        // Total (rowspan 2)
+        const totalCell = document.createElement('td');
+        totalCell.className = 'col-total';
+        totalCell.rowSpan = 2;
+        totalCell.textContent = player.total_score;
+        shotsRow.appendChild(totalCell);
+
+        tbody.appendChild(shotsRow);
+
+        // --- FILA 2: Acumulado progresivo por frame ---
+        const accumRow = document.createElement('tr');
+        if (player.is_current) accumRow.classList.add('current-player');
+        accumRow.classList.add('accum-row');
+
+        for (let i = 0; i < 10; i++) {
+            const td = document.createElement('td');
+            td.className = 'frame-accum-cell';
+            const frame = player.frames[i];
+            // cumulative puede ser un número o null (bono pendiente).
+            if (frame && frame.cumulative !== null && frame.cumulative !== undefined) {
+                td.textContent = frame.cumulative;
+            } else if (frame && frame.shots.length > 0) {
+                // Hay tiros pero el bono aún no se resuelve.
+                td.innerHTML = '<span class="frame-partial">—</span>';
+            } else {
+                td.textContent = '';
+            }
+            accumRow.appendChild(td);
+        }
+
+        tbody.appendChild(accumRow);
+    });
+}
+
+/**
+ * Celdas vacías de un frame sin tiros (2 celdas, 3 en el frame 10).
+ */
+function emptyShotsRow(isTenth) {
+    const n = isTenth ? 3 : 2;
+    let cells = '';
+    for (let i = 0; i < n; i++) {
+        cells += '<span class="frame-shot">&nbsp;</span>';
+    }
+    return `<div class="frame-shots">${cells}</div>`;
+}
+
+/**
+ * Convierte los tiros de un frame en sus símbolos oficiales
+ * (X, /, número, - para cero). Los pinos se reponen tras strike/spare
+ * en el frame 10.
+ *
+ * Devuelve una lista de objetos {text, cls} para pintar cada celda.
+ */
+function frameSymbols(frame, isTenth) {
+    const out = [];
+    const shots = frame.shots || [];
+
+    if (!isTenth) {
+        if (shots.length >= 1) {
+            const s1 = shots[0].pins;
+            if (s1 === 10) {
+                out.push({ text: '', cls: '' });
+                out.push({ text: 'X', cls: 'strike' });
+                return out;
+            }
+            out.push({ text: s1 === 0 ? '-' : String(s1), cls: '' });
+        }
+        if (shots.length >= 2) {
+            const s2 = shots[1].pins;
+            if (shots[0].pins + s2 === 10) {
+                out.push({ text: '/', cls: 'spare' });
+            } else {
+                out.push({ text: s2 === 0 ? '-' : String(s2), cls: '' });
+            }
+        }
+        return out;
+    }
+
+    // Frame 10: cada tiro contra los pinos de pie, con reposición.
+    let standing = 10;
+    for (const shot of shots) {
+        const p = shot.pins;
+        if (p === 10 && standing === 10) {
+            out.push({ text: 'X', cls: 'strike' });
+            standing = 10;
+        } else if (p === standing) {
+            out.push({ text: '/', cls: 'spare' });
+            standing = 10;
+        } else if (p === 0) {
+            out.push({ text: '-', cls: '' });
+            standing -= p;
+        } else {
+            out.push({ text: String(p), cls: '' });
+            standing -= p;
+            if (standing <= 0) standing = 10;
+        }
+    }
+    return out;
+}
+
+/**
+ * Construye el HTML de los tiros de un frame (fila superior).
+ */
+function buildShotsRow(frame, isTenth) {
+    const symbols = frameSymbols(frame, isTenth);
+    const slots = isTenth ? 3 : 2;
+
+    let cells = '';
+    for (let i = 0; i < slots; i++) {
+        const sym = symbols[i];
+        if (sym) {
+            cells += `<span class="frame-shot ${sym.cls}">${sym.text || '&nbsp;'}</span>`;
+        } else {
+            cells += '<span class="frame-shot">&nbsp;</span>';
+        }
+    }
+    return `<div class="frame-shots">${cells}</div>`;
+}
+
+// ──────────────────────────────────────────────
+// Actualización del estado actual
+// ──────────────────────────────────────────────
+
+/**
+ * Actualiza el header con jugador/frame/tiro actual.
+ */
+function updateStatus(data) {
+    if (!data || data.status === 'no_game') {
+        els.teamName.textContent = '—';
+        els.gameStatus.textContent = 'SIN PARTIDA';
+        els.currentPlayer.textContent = '—';
+        els.currentFrame.textContent = '—';
+        els.currentShot.textContent = '—';
+        return;
+    }
+
+    els.teamName.textContent = data.team_name || '—';
+    els.gameStatus.textContent = GAME_STATUS_LABELS[data.status] || data.status || '—';
+
+    if (data.current_player) {
+        els.currentPlayer.textContent = data.current_player.name;
+    } else {
+        els.currentPlayer.textContent = '—';
+    }
+
+    els.currentFrame.textContent = data.current_frame || '—';
+    els.currentShot.textContent = data.current_shot || '—';
+
+    // Si la partida terminó, mostrar mensaje
+    if (data.is_finished) {
+        els.gameStatus.textContent = '🏁 FINALIZADA';
+    }
+}
+
+/**
+ * Actualiza el indicador de estado de visión.
+ */
+let settleTimer = null;
+
+function stopSettleTimer() {
+    if (settleTimer !== null) {
+        clearInterval(settleTimer);
+        settleTimer = null;
+    }
+}
+
+function renderSettleLabel(startedAt, minSeconds) {
+    const elapsed = (Date.now() - startedAt) / 1000;
+    els.visionState.textContent = elapsed < minSeconds
+        ? `ESTABILIZANDO ${Math.floor(elapsed)}/${minSeconds} s`
+        : 'ESTABILIZANDO · CONFIRMANDO';
+}
+
+function updateVisionState(state, info = {}) {
+    // Si el usuario pausó manualmente, el badge muestra "EN PAUSA" y no
+    // se deja pisar por estados de visión que lleguen rezagados.
+    if (manualPaused) return;
+
+    const stateLabels = {
+        'WAITING':          'ESPERANDO',
+        'BALL_DETECTED':    'BOLA DETECTADA',
+        'SETTLING':         'ESTABILIZANDO',
+        'SHOT_REGISTERED':  'TIRO REGISTRADO',
+    };
+    const validStates = Object.keys(stateLabels);
+    const internalState = validStates.includes(state) ? state : 'WAITING';
+
+    stopSettleTimer();
+    els.visionState.textContent = stateLabels[internalState];
+    els.visionState.className = `vision-badge vision-${internalState}`;
+
+    if (internalState === 'SETTLING' && info.settle_min) {
+        const startedAt = Date.now() - (info.settle_elapsed || 0) * 1000;
+        renderSettleLabel(startedAt, info.settle_min);
+        settleTimer = setInterval(
+            () => renderSettleLabel(startedAt, info.settle_min), 250);
+    }
+}
+
+// ──────────────────────────────────────────────
+// Aviso de turno + cuenta regresiva
+// ──────────────────────────────────────────────
+
+/**
+ * Textos del aviso según el tipo de turno.
+ */
+function turnTexts(turn) {
+    switch (turn.kind) {
+        case 'next_player':
+            return { title: 'Turno de', player: turn.name };
+        case 'next_round':
+            return { title: 'Siguiente ronda', player: turn.name };
+        case 'next_shot':
+            return { title: 'Siguiente tiro', player: turn.name };
+        default:
+            return null; // finished
+    }
+}
+
+/**
+ * Recibe el evento de turno y lanza la cuenta regresiva 3-2-1-¡Comienza!
+ * Al terminar, avisa al backend que reanude la visión.
+ */
+function handleTurn(turn) {
+    if (turn.kind === 'finished') {
+        hideCountdown();
+        return;
+    }
+    if (countdownRunning) return;
+    const texts = turnTexts(turn);
+    if (texts === null) return;
+    runCountdown(texts.title, texts.player);
+}
+
+function hideCountdown() {
+    els.countdownOverlay.classList.add('hidden');
+    countdownRunning = false;
+}
+
+/**
+ * Al cargar la página de juego, pide el turno actual para arrancar
+ * la cuenta regresiva del primer tiro (la partida inicia en pausa).
+ */
+async function requestInitialTurn() {
+    try {
+        const res = await fetch('/api/turn');
+        if (res.ok) handleTurn(await res.json());
+    } catch (err) {
+        console.error('Error pidiendo turno inicial:', err);
+    }
+}
+
+/**
+ * Pinta un paso de la cuenta y reinicia sus animaciones.
+ * step: 3, 2, 1 o 'go'.
+ */
+function paintCountdownStep(step) {
+    const ring = els.countdownRing;
+    els.countdownNumber.textContent = step === 'go' ? '¡Comienza!' : step;
+    // Hay colores definidos para 3, 2, 1 y go; los números mayores
+    // reutilizan el color del 3.
+    ring.dataset.step = step === 'go' ? 'go' : String(Math.min(step, 3));
+
+    // Forzar reflow para que las animaciones vuelvan a correr en cada paso.
+    ring.classList.remove('ticking');
+    void ring.offsetWidth;
+    if (step !== 'go') ring.classList.add('ticking');
+}
+
+/**
+ * Muestra el overlay y corre 3 → 2 → 1 → ¡Comienza! y luego /api/resume.
+ */
+function runCountdown(title, playerName) {
+    countdownRunning = true;
+    els.countdownTitle.textContent = title;
+    els.countdownPlayer.textContent = playerName;
+    els.countdownOverlay.classList.remove('hidden');
+
+    let n = COUNTDOWN_SECONDS;
+    paintCountdownStep(n);
+
+    const tick = setInterval(() => {
+        n -= 1;
+        if (n > 0) {
+            paintCountdownStep(n);
+        } else if (n === 0) {
+            paintCountdownStep('go');
+        } else {
+            clearInterval(tick);
+            hideCountdown();
+            resumeVision();
+        }
+    }, 1000);
+}
+
+/**
+ * Pide al backend reanudar el conteo de visión tras la cuenta regresiva.
+ */
+async function resumeVision() {
+    try {
+        await fetch('/api/resume', { method: 'POST' });
+    } catch (err) {
+        console.error('Error al reanudar visión:', err);
+    }
+}
+
+/**
+ * Rehace el último tiro: pide confirmación suave y llama a /api/undo.
+ * El backend borra el tiro del marcador y devuelve el turno al jugador.
+ */
+async function undoLastShot() {
+    const ok = confirm('¿Rehacer el último tiro? El tiro se borrará y el jugador tira de nuevo.');
+    if (!ok) return;
+
+    const btn = els.btnUndo;
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Rehaciendo...';
+    }
+
+    try {
+        const res = await fetch('/api/undo', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+            throw new Error(data.detail || 'No se pudo rehacer el tiro');
+        }
+        // El scoreboard y el turno llegan por WebSocket automáticamente.
+        resetManual();
+    } catch (err) {
+        alert(`❌ ${err.message}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '↩️ Rehacer último tiro';
+        }
+    }
+}
+
+/**
+ * Alterna la pausa manual del conteo de visión.
+ * Es un corte seco: pausa/reanuda sin cuenta regresiva.
+ */
+async function togglePause() {
+    const btn = els.btnPause;
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch('/api/toggle-pause', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+            throw new Error(data.detail || 'No se pudo cambiar la pausa');
+        }
+        // El estado real llega por WebSocket (pause_state), pero lo
+        // aplicamos también aquí por si el broadcast tarda.
+        applyPauseState(data.paused);
+    } catch (err) {
+        alert(`❌ ${err.message}`);
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+/**
+ * Refleja el estado de pausa en el botón y el badge de visión.
+ */
+function applyPauseState(paused) {
+    manualPaused = paused;
+    const btn = els.btnPause;
+    if (btn) {
+        btn.textContent = paused ? '▶️ Reanudar' : '⏸️ Pausar';
+        btn.classList.toggle('btn-resume', paused);
+    }
+    if (paused) {
+        stopSettleTimer();
+        els.visionState.textContent = '⏸ EN PAUSA';
+        els.visionState.className = 'vision-badge vision-PAUSED';
+    }
+}
+
+/**
+ * Consulta el estado de pausa al cargar para sincronizar el botón.
+ */
+async function syncPauseState() {
+    try {
+        const res = await fetch('/api/vision-status');
+        if (res.ok) {
+            const data = await res.json();
+            applyPauseState(data.paused);
+        }
+    } catch (err) {
+        console.error('Error consultando estado de visión:', err);
+    }
+}
+
+/**
+ * Reinicia la partida completa, con confirmación.
+ */
+async function restartGame() {
+    const ok = confirm('¿Seguro? Se borrará el marcador y la partida actual.');
+    if (!ok) return;
+    try {
+        await fetch('/api/reset', { method: 'POST' });
+        // Tras reiniciar, volver al inicio para armar una partida nueva.
+        window.location.href = '/setup';
+    } catch (err) {
+        alert(`❌ Error al reiniciar: ${err.message}`);
+    }
+}
+
+// ──────────────────────────────────────────────
+// Corrección manual
+// ──────────────────────────────────────────────
+
+/**
+ * Ajusta el contador manual de pinos.
+ */
+function adjustPins(delta) {
+    manualPins = Math.max(0, Math.min(10, manualPins + delta));
+    els.manualCount.textContent = manualPins;
+}
+
+/**
+ * Resetea el contador manual.
+ */
+function resetManual() {
+    manualPins = 0;
+    els.manualCount.textContent = '0';
+}
+
+/**
+ * Confirma el tiro manual y lo envía al servidor.
+ */
+async function confirmShot() {
+    if (manualPins < 0 || manualPins > 10) {
+        alert('⚠️ El número de pinos debe estar entre 0 y 10.');
+        return;
+    }
+
+    els.btnConfirm.disabled = true;
+    els.btnConfirm.textContent = '⏳ Enviando...';
+
+    try {
+        const response = await fetch('/api/shot', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ knocked: manualPins }),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || 'Error al registrar el tiro');
+        }
+
+        // El scoreboard se actualizará por WebSocket broadcast
+        resetManual();
+
+    } catch (err) {
+        alert(`❌ Error: ${err.message}`);
+    } finally {
+        els.btnConfirm.disabled = false;
+        els.btnConfirm.textContent = '✅ Confirmar Tiro';
+    }
+}
+
+// ──────────────────────────────────────────────
+// Utilidades
+// ──────────────────────────────────────────────
+
+/**
+ * Actualiza el indicador visual del estado WebSocket.
+ */
+function updateWsStatus(state, text) {
+    els.wsStatus.textContent = text;
+    els.wsStatus.className = `ws-status ws-${state}`;
+}
+
+// ──────────────────────────────────────────────
+// Inicialización
+// ──────────────────────────────────────────────
+
+// Exponer funciones al scope global (usadas por onclick en HTML)
+window.adjustPins = adjustPins;
+window.resetManual = resetManual;
+window.confirmShot = confirmShot;
+window.undoLastShot = undoLastShot;
+window.restartGame = restartGame;
+window.togglePause = togglePause;
+
+// Iniciar conexión al cargar la página
+document.addEventListener('DOMContentLoaded', () => {
+    console.log('🎳 Iniciando Bowling Monitor...');
+    connectWebSocket();
+});
