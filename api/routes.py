@@ -14,7 +14,7 @@ Endpoints:
 
 import asyncio
 from pathlib import Path
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import AsyncGenerator, Dict, List, Optional, Union
 
 import cv2
 import numpy as np
@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from game.logic import GameLogic
 from storage.excel_writer import ExcelWriter
-from vision.camera import CameraStream
+from vision.camera import CameraStream, find_usb_cameras
 from vision.detector import BowlingDetector
 from vision.pipeline import VisionPipeline
 
@@ -95,6 +95,14 @@ def _on_turn_callback(turn: Dict) -> None:
 class StartGameRequest(BaseModel):
     team: str = Field(..., min_length=1, max_length=50)
     players: List[str] = Field(..., min_length=1, max_length=4)
+    camera_source: Optional[str] = Field(
+        default=None,
+        description=(
+            "Fuente de video. Si es un número ('0', '2') se usa como índice USB; "
+            "si es una URL ('http://...') se usa como cámara IP. "
+            "Si se omite, se mantiene la cámara actual."
+        ),
+    )
 
 
 class ShotRequest(BaseModel):
@@ -131,9 +139,61 @@ async def results_page(request: Request) -> HTMLResponse:
 
 # ── API REST ──────────────────────────────────────────────────
 
+@router.get("/api/cameras")
+async def list_cameras() -> dict:
+    """
+    Detecta cámaras USB disponibles y sugiere cuál usar.
+
+    El sugerido es el de mayor índice (suele ser la cámara USB externa,
+    no la webcam integrada).
+    """
+    current: Optional[str] = None
+    if camera is not None:
+        current = str(camera.camera_index)
+
+    detected: List[int] = find_usb_cameras()
+    suggested: Optional[int] = max(detected) if detected else None
+
+    return {
+        "detected": detected,
+        "suggested": suggested,
+        "current": current,
+    }
+
+
+def _swap_camera(source: str) -> None:
+    """Detiene la cámara actual y abre una nueva con la fuente dada."""
+    global camera
+    if camera is None or vision_pipeline is None:
+        return
+
+    # Parsear: si es dígito, índice USB; si no, URL.
+    new_source: Union[int, str] = int(source) if source.lstrip("-").isdigit() else source
+
+    # Si ya es la misma fuente, no hacemos nada.
+    if new_source == camera.camera_index:
+        return
+
+    width, height, fps, rotate = camera.width, camera.height, camera.fps, camera.rotate
+    camera.stop()
+    camera = CameraStream(
+        camera_index=new_source,
+        width=width,
+        height=height,
+        fps=fps,
+        rotate=rotate,
+    )
+    camera.start()
+    vision_pipeline.camera = camera
+
+
 @router.post("/api/start")
 async def start_game(body: StartGameRequest) -> dict:
     try:
+        # Si el usuario eligió otra cámara en el setup, la cambiamos.
+        if body.camera_source is not None:
+            _swap_camera(body.camera_source)
+
         game = game_logic.new_game(team=body.team, players=body.players)
         excel_writer.start_game_file(game)
         # La partida arranca con la visión en pausa; el frontend mostrará
@@ -161,7 +221,87 @@ async def resume_vision() -> dict:
     if vision_pipeline is None:
         raise HTTPException(status_code=409, detail="Visión no inicializada")
     vision_pipeline.resume()
-    return {"status": "resumed"}
+    return {"status": "resumed", "paused": vision_pipeline.is_paused}
+
+
+@router.get("/api/vision-status")
+async def vision_status() -> dict:
+    """Estado de la visión (pausada o activa), para sincronizar el botón."""
+    if vision_pipeline is None:
+        return {"paused": True, "available": False}
+    return {"paused": vision_pipeline.is_paused, "available": True}
+
+
+@router.post("/api/pause")
+async def pause_vision() -> dict:
+    """Pausa manual del conteo de visión (botón de pausa en la UI)."""
+    if vision_pipeline is None:
+        raise HTTPException(status_code=409, detail="Visión no inicializada")
+    vision_pipeline.pause()
+    await _broadcast_pause_state(True)
+    return {"status": "paused", "paused": True}
+
+
+@router.post("/api/toggle-pause")
+async def toggle_pause() -> dict:
+    """
+    Alterna el estado de pausa manual.
+
+    Pausar es un corte seco (no dispara cuenta regresiva). Reanudar
+    manualmente tampoco: retoma el conteo de inmediato.
+    """
+    if vision_pipeline is None:
+        raise HTTPException(status_code=409, detail="Visión no inicializada")
+
+    if vision_pipeline.is_paused:
+        vision_pipeline.resume()
+    else:
+        vision_pipeline.pause()
+
+    paused = vision_pipeline.is_paused
+    await _broadcast_pause_state(paused)
+    return {"status": "toggled", "paused": paused}
+
+
+@router.post("/api/undo")
+async def undo_last_shot() -> dict:
+    """
+    Rehace el último tiro: lo borra del marcador y devuelve el turno
+    al jugador que lo realizó, para que pueda tirar otra vez.
+    """
+    try:
+        removed = game_logic.undo_last_shot()
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    game = game_logic.current_game
+
+    # Reflejar el undo en el Excel
+    excel_writer.undo_shot(
+        game=game,
+        player_id=removed["player_id"],
+        frame_number=removed["frame"],
+        shot_number=removed["shot"],
+        pins=removed["pins"],
+    )
+
+    scoreboard = game_logic.get_scoreboard()
+    await _broadcast_scoreboard(scoreboard)
+
+    # Pausar la visión y lanzar la cuenta regresiva del tiro repetido.
+    if vision_pipeline is not None:
+        vision_pipeline.pause()
+        vision_pipeline.state_machine.reset()
+        turn = {
+            "kind": "next_shot",
+            "player_id": removed["player_id"],
+            "name": removed["name"],
+            "frame": removed["frame"],
+            "shot": removed["shot"],
+        }
+        await _broadcast_turn(turn)
+
+    return {"status": "undone", "removed": removed}
 
 
 @router.post("/api/reset")
@@ -315,6 +455,18 @@ async def _broadcast_turn(turn: dict) -> None:
         })
     except Exception as e:
         print(f"Error en broadcast de turno: {e}")
+
+
+async def _broadcast_pause_state(paused: bool) -> None:
+    """Avisa a todas las pestañas si la visión quedó pausada o activa."""
+    try:
+        from api.websocket import manager
+        await manager.broadcast_json({
+            "type": "pause_state",
+            "data": {"paused": paused},
+        })
+    except Exception as e:
+        print(f"Error en broadcast de pausa: {e}")
 
 
 def _current_turn_event() -> dict:
