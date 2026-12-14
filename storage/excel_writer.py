@@ -13,6 +13,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from game.logic import compute_frame_scores
 from game.models import Frame, Game
 
 
@@ -259,10 +260,12 @@ class ExcelWriter:
         )
 
     def _refresh_player_row(self, ws, player, idx: int, game: Game) -> None:
-        """Vuelve a pintar los tiros y acumulados del jugador."""
+        """Vuelve a pintar los tiros y acumulados oficiales del jugador."""
         fila = self._player_row_start(idx)
         col = 3
-        acumulado_total = 0
+
+        # Acumulados oficiales (None = bono pendiente).
+        acumulados = compute_frame_scores(player.frames)
 
         for frame_num in range(1, 11):
             ancho = 3 if frame_num == 10 else 2
@@ -281,11 +284,9 @@ class ExcelWriter:
                 for off, simbolo in enumerate(simbolos[:ancho]):
                     ws.cell(row=fila + 1, column=col + off, value=simbolo)
 
-                if frame.is_complete or frame_num == 10:
-                    acumulado_total += frame.total_pins
-                    ws.cell(row=fila + 2, column=col, value=acumulado_total)
-                else:
-                    ws.cell(row=fila + 2, column=col, value=None)
+                acum = acumulados[frame_num - 1]
+                # Un acumulado None (bono pendiente) se deja en blanco.
+                ws.cell(row=fila + 2, column=col, value=acum)
             else:
                 ws.cell(row=fila + 2, column=col, value=None)
 
@@ -296,23 +297,120 @@ class ExcelWriter:
 
     @staticmethod
     def _frame_symbols(frame: Frame, frame_num: int) -> list:
-        """Devuelve los símbolos a mostrar en las celdas del frame."""
+        """
+        Devuelve los símbolos a mostrar en las celdas del frame.
+
+        Frames 1-9: hasta 2 símbolos (X cierra el frame).
+        Frame 10: hasta 3 símbolos; los pinos se reponen tras un
+        strike o spare, así que un spare se mide contra el tiro previo.
+        """
+        if not frame.shots:
+            return []
+
+        if frame_num < 10:
+            simbolos = []
+            s1 = frame.shots[0].pins_knocked
+            if s1 == 10:
+                return ["X", ""]  # strike cierra el frame
+            simbolos.append("-" if s1 == 0 else str(s1))
+            if len(frame.shots) >= 2:
+                s2 = frame.shots[1].pins_knocked
+                if s1 + s2 == 10:
+                    simbolos.append("/")
+                elif s2 == 0:
+                    simbolos.append("-")
+                else:
+                    simbolos.append(str(s2))
+            return simbolos
+
+        # Frame 10: cada tiro se evalúa contra los pinos de pie que tenía.
         simbolos = []
-        suma = 0
-        for i, shot in enumerate(frame.shots, start=1):
-            if i == 1 and shot.pins_knocked == 10 and frame_num < 10:
+        standing = 10
+        for i, shot in enumerate(frame.shots):
+            p = shot.pins_knocked
+            if p == 10 and standing == 10:
                 simbolos.append("X")
-                return simbolos + [""]  # frame cerrado en 1 tiro
-            if i >= 2 and (suma + shot.pins_knocked) == 10 and simbolos[-1] != "X":
-                simbolos.append("/")
-            elif shot.pins_knocked == 10:
-                simbolos.append("X")
-            elif shot.pins_knocked == 0:
+                standing = 10  # se reponen
+            elif p == standing:
+                simbolos.append("/")  # spare: completó los de pie
+                standing = 10  # se reponen
+            elif p == 0:
                 simbolos.append("-")
+                standing -= p
             else:
-                simbolos.append(str(shot.pins_knocked))
-            suma += shot.pins_knocked
+                simbolos.append(str(p))
+                standing -= p
+            # Si no se completó el set, el siguiente tiro ve lo que queda.
+            if simbolos[-1] not in ("X", "/"):
+                if standing <= 0:
+                    standing = 10
         return simbolos
+
+    # ──────────────────────────────────────────────────────────
+    # Rehacer último tiro
+    # ──────────────────────────────────────────────────────────
+
+    def undo_shot(
+        self,
+        game: Game,
+        player_id: int,
+        frame_number: int,
+        shot_number: int,
+        pins: int,
+    ) -> None:
+        """
+        Refleja en el Excel que se rehízo un tiro.
+
+        - Vuelve a pintar la fila del jugador afectado (los tiros ya
+          no están en memoria, así que las celdas quedan en blanco
+          automáticamente).
+        - Deja constancia en la hoja "Detalle" con una fila marcada
+          como UNDO.
+        """
+        if self.current_file is None or not self.current_file.exists():
+            return
+
+        wb = load_workbook(self.current_file)
+        ws = wb["Marcador"]
+
+        player = next(
+            (p for p in game.players if p.player_id == player_id), None,
+        )
+        if player is None:
+            wb.save(self.current_file)
+            return
+
+        idx = game.players.index(player)
+        self._refresh_player_row(ws, player, idx, game)
+
+        # Dejar constancia en Detalle
+        if "Detalle" not in wb.sheetnames:
+            ws_det = wb.create_sheet("Detalle")
+            self._write_detail_headers(ws_det)
+        ws_det = wb["Detalle"]
+        row = ws_det.max_row + 1
+        data = [
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            game.game_id,
+            game.team_name,
+            self._player_label(player, game),
+            frame_number,
+            shot_number,
+            f"UNDO (-{pins})",
+            player.total_score,
+        ]
+        for col_idx, value in enumerate(data, start=1):
+            cell = ws_det.cell(row=row, column=col_idx, value=value)
+            cell.alignment = Alignment(horizontal="center")
+            cell.font = Font(italic=True, color="B00020")
+
+        wb.save(self.current_file)
+        self.workbook = wb
+
+        print(
+            f"↩️  Excel: tiro deshecho en {self._player_label(player, game)} "
+            f"F{frame_number}T{shot_number} ({pins} pinos)"
+        )
 
     # ──────────────────────────────────────────────────────────
     # Hoja de detalle (respaldo)
