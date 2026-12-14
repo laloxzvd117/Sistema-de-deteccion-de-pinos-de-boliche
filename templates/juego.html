@@ -31,8 +31,9 @@
     <!-- Header con estado actual -->
     <header class="game-header">
         <div class="game-info">
+            <span class="brand-tag">🎳 CDV · Sistema de Boliche</span>
             <span id="teamName" class="team-name">—</span>
-            <span id="gameStatus" class="game-status">CONECTANDO...</span>
+            <span id="gameStatus" class="game-status">CONECTANDO…</span>
         </div>
         <div class="current-turn">
             <div class="turn-item">
@@ -61,7 +62,7 @@
     <!-- Indicador de estado de visión -->
     <section class="vision-status">
         <span class="vision-label">Estado de visión:</span>
-        <span id="visionState" class="vision-badge vision-WAITING">WAITING</span>
+        <span id="visionState" class="vision-badge vision-WAITING">ESPERANDO</span>
     </section>
 
     <!-- Marcador / Scoreboard -->
@@ -111,6 +112,9 @@
             <button class="btn btn-secondary" id="btnReset" onclick="resetManual()">
                 🧹 Limpiar contador
             </button>
+            <button class="btn btn-warning" id="btnUndo" onclick="undoLastShot()">
+                ↩️ Rehacer último tiro
+            </button>
             <button class="btn btn-danger" id="btnRestart" onclick="restartGame()">
                 ♻️ Reiniciar partida
             </button>
@@ -122,6 +126,9 @@
 
     <!-- Navegación -->
     <div class="nav-actions">
+        <button class="btn btn-pause" id="btnPause" onclick="togglePause()">
+            ⏸️ Pausar
+        </button>
         <a href="/setup" class="btn btn-secondary">🏠 Inicio</a>
         <a href="/results" class="btn btn-secondary">🏁 Ver Resultados</a>
     </div>
