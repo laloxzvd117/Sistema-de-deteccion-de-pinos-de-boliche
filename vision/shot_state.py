@@ -43,14 +43,134 @@ MAX_SETTLE_SECONDS: float = 20.0
 # el parpadeo del detector (una persona que cruza, un frame quemado).
 SMOOTH_WINDOW_SECONDS: float = 1.0
 
-# Segundos mínimos entre un tiro y el siguiente.
-COOLDOWN_SECONDS: float = 3.0
+# Segundos mínimos entre un tiro y el siguiente. Equivale a la "pausa
+# de acomodo" tras cada tiro: el pinsetter baja a recolocar los pinos
+# que quedaron en pie y, si se contaran durante ese ciclo, el tiro
+# siguiente arrancaría con un rack inflado. 10 s cubren la máquina del
+# Centro Deportivo Veracruzano. Si en algún tiro la máquina se traba,
+# el botón de pausa manual del tablero sirve de válvula de escape.
+COOLDOWN_SECONDS: float = 10.0
 
 # Disparo de respaldo: si la bola no se detecta pero los pinos de pie
 # bajan al menos DROP_MIN_PINS y el conteo se sostiene DROP_CONFIRM_SECONDS,
 # se inicia el asentamiento igual.
 DROP_MIN_PINS: int = 2
 DROP_CONFIRM_SECONDS: float = 0.7
+
+
+# ══════════════════════════════════════════════════════════════
+# VALIDADOR TEMPORAL DE PINOS
+# ══════════════════════════════════════════════════════════════
+# Un pino solo se cuenta como "en pie" tras N segundos de detección
+# continua (tolera huecos). Así se filtran falsos positivos de un
+# frame suelto (parpadeo del modelo) sin esperar a la ventana de
+# suavizado del state machine.
+PIN_VALIDATION_SECONDS: float = 0.5   # Tiempo continuo para confirmar
+PIN_LOSS_TOLERANCE: float = 0.7       # Tolerancia sin verlo antes de descartar
+PIN_IOU_MATCH: float = 0.3            # IoU mínimo para considerar el mismo pino
+
+
+def _box_iou(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
+    """IoU entre dos cajas (x1, y1, x2, y2)."""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter == 0:
+        return 0.0
+    ua = max(1, (ax2 - ax1) * (ay2 - ay1)) + max(1, (bx2 - bx1) * (by2 - by1)) - inter
+    return inter / ua
+
+
+class PinValidator:
+    """
+    Trackea cada pino individualmente por IoU y valida presencia continua.
+
+    Un pino se considera "validado" (y cuenta en el conteo) solo después
+    de ser detectado durante PIN_VALIDATION_SECONDS continuos. Si deja
+    de verse más de PIN_LOSS_TOLERANCE segundos, se descarta.
+
+    Esto convierte el ruido de "YOLO vio 7 pinos un frame, 9 al siguiente,
+    8 otro" en un conteo estable basado en presencia real.
+    """
+
+    def __init__(
+        self,
+        validation_seconds: float = PIN_VALIDATION_SECONDS,
+        loss_tolerance: float = PIN_LOSS_TOLERANCE,
+        iou_threshold: float = PIN_IOU_MATCH,
+    ) -> None:
+        self.validation_seconds = validation_seconds
+        self.loss_tolerance = loss_tolerance
+        self.iou_threshold = iou_threshold
+        # Cada pino tracked: dict con box, first_seen, last_seen, confirmed
+        self._tracks: List[Dict] = []
+        self._paused: bool = False
+
+    def set_paused(self, paused: bool) -> None:
+        """Durante la pausa de acomodo no se descartan pinos por "no verlos"
+        (la máquina los tapa, no es que se cayeran). Solo se mantienen."""
+        self._paused = paused
+
+    def update(
+        self,
+        boxes: List[Tuple[int, int, int, int]],
+        now: float,
+    ) -> int:
+        """
+        Actualiza el estado con las cajas detectadas este frame.
+
+        Returns:
+            Número de pinos VALIDADOS (confirmados) actualmente en pie.
+        """
+        # 1. Emparejar cada caja nueva con el track más cercano por IoU.
+        matched_tracks = set()
+        for box in boxes:
+            best_iou = 0.0
+            best_idx = -1
+            for i, track in enumerate(self._tracks):
+                if i in matched_tracks:
+                    continue
+                iou = _box_iou(box, track["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_idx = i
+            if best_idx >= 0 and best_iou >= self.iou_threshold:
+                # Mismo pino: actualizar caja y última vez visto.
+                t = self._tracks[best_idx]
+                t["box"] = box
+                t["last_seen"] = now
+                if not t["confirmed"] and (now - t["first_seen"]) >= self.validation_seconds:
+                    t["confirmed"] = True
+                matched_tracks.add(best_idx)
+            else:
+                # Pino nuevo: empieza período de validación.
+                self._tracks.append({
+                    "box": box,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "confirmed": False,
+                })
+
+        # 2. Descartar tracks que llevan mucho sin verse (salvo en pausa).
+        if not self._paused:
+            cutoff = now - self.loss_tolerance
+            self._tracks = [t for t in self._tracks if t["last_seen"] >= cutoff]
+
+        # 3. Contar solo los CONFIRMADOS (tope 10, por si YOLO ve de más).
+        confirmed = sum(1 for t in self._tracks if t["confirmed"])
+        return min(confirmed, 10)
+
+    def reset(self) -> None:
+        """Olvida todos los tracks (al cambiar de turno o reiniciar)."""
+        self._tracks.clear()
+        self._paused = False
+
+    def validated_count(self) -> int:
+        """Nº de pinos actualmente confirmados."""
+        return min(sum(1 for t in self._tracks if t["confirmed"]), 10)
 
 
 class ShotState(Enum):
