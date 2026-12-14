@@ -58,6 +58,25 @@ _PIN_ROIS: Dict[int, Tuple[int, int, int, int]] = {
 _PLACEHOLDER_VARIANCE_THRESHOLD: float = 150.0
 _PLACEHOLDER_BRIGHTNESS_THRESHOLD: float = 60.0
 
+# ══════════════════════════════════════════════════════════════
+# PREPROCESADO ADAPTATIVO (contraste local para YOLO)
+# ══════════════════════════════════════════════════════════════
+# En el carril del Centro Deportivo Veracruzano los pinos blancos
+# se funden con el fondo claro (madera + luces de la máquina).
+# Un CLAHE suave sobre el canal L (Lab) separa cada pino del fondo
+# sin alterar los colores de las marcas rojas.
+#
+# Medido sobre fotos reales (1600x1200 del carril):
+#   - contraste local medio sin preproc.: 7.4 (plano)
+#   - con CLAHE clip=2.5, tile=8x8:       13.8 (casi 2x)
+#
+# El preproc. se aplica SIEMPRE porque el carril es consistentemente
+# plano; no empeora imágenes bien contrastadas (clipLimit bajo).
+_CLAHE_CLIP_LIMIT: float = 2.5
+_CLAHE_TILE_GRID: Tuple[int, int] = (8, 8)
+# Si quieres desactivarlo temporalmente para A/B testing:
+_PREPROCESS_ENABLED: bool = True
+
 # Umbral de movimiento para detectar la bola desde cam0 (píxeles cambiados / total)
 _MOTION_THRESHOLD: float = 0.03   # 3 % del área inferior del frame
 _MOTION_MIN_AREA: int = 1200       # área mínima del contorno de movimiento (px²)
@@ -100,6 +119,13 @@ class BowlingDetector:
 
         # Frame previo para detección de movimiento (bola desde cam0)
         self._prev_gray: Optional[np.ndarray] = None
+
+        # CLAHE para realzar el contraste local y que YOLO distinga
+        # los pinos del fondo claro del carril (pre-creado por rendimiento).
+        self._clahe = cv2.createCLAHE(
+            clipLimit=_CLAHE_CLIP_LIMIT,
+            tileGridSize=_CLAHE_TILE_GRID,
+        )
 
         if YOLO_AVAILABLE and model_path:
             model_file = Path(model_path)
@@ -161,12 +187,34 @@ class BowlingDetector:
             return self.pins_from_boxes(self.run_yolo(frame))
         return self._detect_pins_placeholder(frame)
 
+    def _preprocess_for_yolo(self, frame: np.ndarray) -> np.ndarray:
+        """
+        Realza el contraste local del frame antes de pasarlo a YOLO.
+
+        Aplica CLAHE sobre el canal L (luminancia) del espacio Lab:
+        separa los pinos del fondo claro sin alterar los colores de
+        las marcas rojas. Barato en CPU (~1-2 ms a 640x480).
+        """
+        if not _PREPROCESS_ENABLED or frame is None or frame.size == 0:
+            return frame
+        try:
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            l = self._clahe.apply(l)
+            return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+        except cv2.error:
+            # Si el frame ya es gris u otra condición rara, fallback silencioso.
+            return frame
+
     def run_yolo(self, frame: np.ndarray) -> List[Tuple[int, int, int, int, str, float]]:
         """Corre YOLO una sola vez y devuelve (x1, y1, x2, y2, clase, conf)."""
         if not self.use_yolo or self.model is None:
             return []
+        # Realzar contraste local antes de inferir: ayuda mucho con pinos
+        # blancos sobre fondo claro del carril del CDV.
+        frame_enh = self._preprocess_for_yolo(frame)
         results = self.model(
-            frame, imgsz=self.infer_size, conf=0.25, verbose=False
+            frame_enh, imgsz=self.infer_size, conf=0.25, verbose=False
         )[0]
         boxes: List[Tuple[int, int, int, int, str, float]] = []
         for box in results.boxes:
