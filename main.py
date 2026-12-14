@@ -47,13 +47,23 @@ DEFAULT_CAM_SOURCE: int = -1
 async def lifespan(app: FastAPI):
     """Ciclo de vida de la app: inicia y detiene el pipeline de visión."""
     from vision.camera import CameraStream
-    from vision.detector import BowlingDetector
     from api.routes import init_vision_system, start_vision_system, stop_vision_system
+
+    onnx_path = MODELS_DIR / "boliche.onnx"
+    pt_path = MODELS_DIR / "boliche.pt"
+
+    if onnx_path.exists():
+        from vision.detector_onnx import BowlingDetector
+        model_path = str(onnx_path)
+        print("🔧 Usando detector ONNX (ligero)")
+    else:
+        from vision.detector import BowlingDetector
+        model_path = str(pt_path)
+        print("🔧 Usando detector PyTorch (pesado)")
 
     cam = CameraStream(camera_index=DEFAULT_CAM_SOURCE)
     cam.start()
 
-    model_path = str(MODELS_DIR / "boliche.pt")
     det = BowlingDetector(model_path=model_path)
 
     init_vision_system(cam, det)
@@ -101,10 +111,19 @@ app.include_router(ws_router)
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Sistema de Monitoreo de Boliche")
+    parser.add_argument("--port", type=int, default=8000, help="Puerto HTTP (default: 8000)")
+    parser.add_argument("--lane", type=int, default=1, help="Número de carril (1 o 2)")
+    args = parser.parse_args()
+
+    print(f"🎳 Carril {args.lane} en puerto {args.port}")
+
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=8000,
+        port=args.port,
         reload=False,
         log_level="info",
     )
