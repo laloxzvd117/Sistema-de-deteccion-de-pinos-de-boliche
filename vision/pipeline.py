@@ -22,7 +22,7 @@ from game.logic import GameLogic
 from storage.excel_writer import ExcelWriter
 from vision.camera import CameraStream
 from vision.detector import BowlingDetector
-from vision.shot_state import ShotStateMachine
+from vision.shot_state import PinValidator, ShotStateMachine
 
 PROCESS_INTERVAL: float = 0.02
 BALL_WINDOW: int = 5
@@ -54,6 +54,10 @@ class VisionPipeline:
             get_remaining_pins=game_logic.get_remaining_pins,
         )
 
+        # Validador temporal: cada pino necesita 0.5 s de detección
+        # continua para contar. Filtra falsos positivos de frames sueltos.
+        self.pin_validator: PinValidator = PinValidator()
+
         self.on_shot: Optional[Callable[[Dict[str, Any]], None]] = on_shot
         self.on_turn: Optional[Callable[[Dict[str, Any]], None]] = on_turn
 
@@ -75,6 +79,9 @@ class VisionPipeline:
     def pause(self) -> None:
         """Detiene el conteo de tiros sin apagar el hilo de visión."""
         self._paused = True
+        # En pausa el validador no descarta pinos por "no verlos":
+        # la máquina está moviendo cosas y los pinos quedan tapados.
+        self.pin_validator.set_paused(True)
 
     def resume(self) -> None:
         """Reanuda el conteo de tiros tras la cuenta regresiva.
@@ -88,6 +95,10 @@ class VisionPipeline:
             self._ball_hist.clear()
             self.last_ball = False
         self.state_machine.reset()
+        # Al reanudar, el validador olvida el rack anterior: la máquina
+        # acaba de mover pinos y los que estaban "validados" ya no sirven.
+        self.pin_validator.reset()
+        self.pin_validator.set_paused(False)
         self._paused = False
 
     @property
@@ -144,9 +155,15 @@ class VisionPipeline:
             return
 
         det = self.detector
+        now = time.time()
         if det.use_yolo and det._has_bowling_classes():
             boxes = det.run_yolo(frame)
-            pins = det.pins_from_boxes(boxes)
+            # Cajas de pinos de pie (solo las clasificadas como "pie").
+            de_pie, _ = det.classify_boxes(boxes)
+            pin_boxes = [(x1, y1, x2, y2) for x1, y1, x2, y2, _, _ in de_pie]
+            # Validador: solo cuenta pinos con 0.5 s de detección continua.
+            validated = self.pin_validator.update(pin_boxes, now)
+            pins = [True] * validated + [False] * (10 - validated)
         else:
             boxes = []
             pins = det.detect_pins(frame)
