@@ -35,7 +35,9 @@ const els = {
     btnPlus:       document.getElementById('btnPlus'),
     btnConfirm:    document.getElementById('btnConfirm'),
     btnReset:      document.getElementById('btnReset'),
+    btnUndo:       document.getElementById('btnUndo'),
     btnRestart:    document.getElementById('btnRestart'),
+    btnPause:      document.getElementById('btnPause'),
     countdownOverlay: document.getElementById('countdownOverlay'),
     countdownTitle:   document.getElementById('countdownTitle'),
     countdownPlayer:  document.getElementById('countdownPlayer'),
@@ -49,6 +51,18 @@ const COUNTDOWN_SECONDS = 5;
 
 // Evita que dos cuentas regresivas corran a la vez.
 let countdownRunning = false;
+
+// Estado de pausa manual (lo mantiene sincronizado el backend).
+let manualPaused = false;
+
+// Traduce los estados del juego que vienen del backend al español
+// para mostrarlos en el header.
+const GAME_STATUS_LABELS = {
+    'NOT_STARTED': 'NO INICIADA',
+    'IN_PROGRESS': 'EN CURSO',
+    'FINISHED':    'FINALIZADA',
+    'PAUSED':      'EN PAUSA',
+};
 
 // ──────────────────────────────────────────────
 // WebSocket
@@ -74,6 +88,8 @@ function connectWebSocket() {
         ws.send(JSON.stringify({ type: 'get_scoreboard' }));
         // Pedir el turno actual para lanzar la primera cuenta regresiva.
         requestInitialTurn();
+        // Sincronizar el botón de pausa con el estado real del backend.
+        syncPauseState();
     };
 
     ws.onmessage = (event) => {
@@ -125,6 +141,10 @@ function handleWsMessage(msg) {
 
         case 'turn':
             handleTurn(msg.data);
+            break;
+
+        case 'pause_state':
+            applyPauseState(msg.data.paused);
             break;
 
         case 'pong':
@@ -190,14 +210,12 @@ function updateScoreboard(data) {
         for (let i = 0; i < 10; i++) {
             const td = document.createElement('td');
             td.className = 'frame-shots-cell';
+            const isTenth = i === 9;
             const frame = player.frames[i];
             if (frame) {
-                td.innerHTML = buildShotsRow(frame);
+                td.innerHTML = buildShotsRow(frame, isTenth);
             } else {
-                td.innerHTML = `<div class="frame-shots">
-                    <span class="frame-shot">&nbsp;</span>
-                    <span class="frame-shot">&nbsp;</span>
-                </div>`;
+                td.innerHTML = emptyShotsRow(isTenth);
             }
             shotsRow.appendChild(td);
         }
@@ -220,10 +238,12 @@ function updateScoreboard(data) {
             const td = document.createElement('td');
             td.className = 'frame-accum-cell';
             const frame = player.frames[i];
-            if (frame && frame.is_complete) {
+            // cumulative puede ser un número o null (bono pendiente).
+            if (frame && frame.cumulative !== null && frame.cumulative !== undefined) {
                 td.textContent = frame.cumulative;
             } else if (frame && frame.shots.length > 0) {
-                td.innerHTML = `<span class="frame-partial">${frame.cumulative}</span>`;
+                // Hay tiros pero el bono aún no se resuelve.
+                td.innerHTML = '<span class="frame-partial">—</span>';
             } else {
                 td.textContent = '';
             }
@@ -235,25 +255,88 @@ function updateScoreboard(data) {
 }
 
 /**
- * Construye el HTML de los tiros de un frame (fila superior).
+ * Celdas vacías de un frame sin tiros (2 celdas, 3 en el frame 10).
  */
-function buildShotsRow(frame) {
-    if (frame.is_strike) {
-        return `<div class="frame-shots">
-            <span class="frame-shot">&nbsp;</span>
-            <span class="frame-shot strike">X</span>
-        </div>`;
+function emptyShotsRow(isTenth) {
+    const n = isTenth ? 3 : 2;
+    let cells = '';
+    for (let i = 0; i < n; i++) {
+        cells += '<span class="frame-shot">&nbsp;</span>';
+    }
+    return `<div class="frame-shots">${cells}</div>`;
+}
+
+/**
+ * Convierte los tiros de un frame en sus símbolos oficiales
+ * (X, /, número, - para cero). Los pinos se reponen tras strike/spare
+ * en el frame 10.
+ *
+ * Devuelve una lista de objetos {text, cls} para pintar cada celda.
+ */
+function frameSymbols(frame, isTenth) {
+    const out = [];
+    const shots = frame.shots || [];
+
+    if (!isTenth) {
+        if (shots.length >= 1) {
+            const s1 = shots[0].pins;
+            if (s1 === 10) {
+                out.push({ text: '', cls: '' });
+                out.push({ text: 'X', cls: 'strike' });
+                return out;
+            }
+            out.push({ text: s1 === 0 ? '-' : String(s1), cls: '' });
+        }
+        if (shots.length >= 2) {
+            const s2 = shots[1].pins;
+            if (shots[0].pins + s2 === 10) {
+                out.push({ text: '/', cls: 'spare' });
+            } else {
+                out.push({ text: s2 === 0 ? '-' : String(s2), cls: '' });
+            }
+        }
+        return out;
     }
 
-    const s1 = frame.shots[0] ? (frame.shots[0].pins === 0 ? '—' : frame.shots[0].pins) : '';
-    const s2 = frame.shots[1] !== undefined
-        ? (frame.is_spare ? '/' : (frame.shots[1].pins === 0 ? '—' : frame.shots[1].pins))
-        : '';
+    // Frame 10: cada tiro contra los pinos de pie, con reposición.
+    let standing = 10;
+    for (const shot of shots) {
+        const p = shot.pins;
+        if (p === 10 && standing === 10) {
+            out.push({ text: 'X', cls: 'strike' });
+            standing = 10;
+        } else if (p === standing) {
+            out.push({ text: '/', cls: 'spare' });
+            standing = 10;
+        } else if (p === 0) {
+            out.push({ text: '-', cls: '' });
+            standing -= p;
+        } else {
+            out.push({ text: String(p), cls: '' });
+            standing -= p;
+            if (standing <= 0) standing = 10;
+        }
+    }
+    return out;
+}
 
-    return `<div class="frame-shots">
-        <span class="frame-shot">${s1}</span>
-        <span class="frame-shot ${frame.is_spare ? 'spare' : ''}">${s2}</span>
-    </div>`;
+/**
+ * Construye el HTML de los tiros de un frame (fila superior).
+ */
+function buildShotsRow(frame, isTenth) {
+    const symbols = frameSymbols(frame, isTenth);
+    const slots = isTenth ? 3 : 2;
+
+    let cells = '';
+    for (let i = 0; i < slots; i++) {
+        const sym = symbols[i];
+        if (sym) {
+            cells += `<span class="frame-shot ${sym.cls}">${sym.text || '&nbsp;'}</span>`;
+        } else {
+            cells += '<span class="frame-shot">&nbsp;</span>';
+        }
+    }
+    return `<div class="frame-shots">${cells}</div>`;
 }
 
 // ──────────────────────────────────────────────
@@ -274,7 +357,7 @@ function updateStatus(data) {
     }
 
     els.teamName.textContent = data.team_name || '—';
-    els.gameStatus.textContent = data.status || '—';
+    els.gameStatus.textContent = GAME_STATUS_LABELS[data.status] || data.status || '—';
 
     if (data.current_player) {
         els.currentPlayer.textContent = data.current_player.name;
@@ -311,6 +394,10 @@ function renderSettleLabel(startedAt, minSeconds) {
 }
 
 function updateVisionState(state, info = {}) {
+    // Si el usuario pausó manualmente, el badge muestra "EN PAUSA" y no
+    // se deja pisar por estados de visión que lleguen rezagados.
+    if (manualPaused) return;
+
     const stateLabels = {
         'WAITING':          'ESPERANDO',
         'BALL_DETECTED':    'BOLA DETECTADA',
@@ -440,6 +527,93 @@ async function resumeVision() {
 }
 
 /**
+ * Rehace el último tiro: pide confirmación suave y llama a /api/undo.
+ * El backend borra el tiro del marcador y devuelve el turno al jugador.
+ */
+async function undoLastShot() {
+    const ok = confirm('¿Rehacer el último tiro? El tiro se borrará y el jugador tira de nuevo.');
+    if (!ok) return;
+
+    const btn = els.btnUndo;
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Rehaciendo...';
+    }
+
+    try {
+        const res = await fetch('/api/undo', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+            throw new Error(data.detail || 'No se pudo rehacer el tiro');
+        }
+        // El scoreboard y el turno llegan por WebSocket automáticamente.
+        resetManual();
+    } catch (err) {
+        alert(`❌ ${err.message}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '↩️ Rehacer último tiro';
+        }
+    }
+}
+
+/**
+ * Alterna la pausa manual del conteo de visión.
+ * Es un corte seco: pausa/reanuda sin cuenta regresiva.
+ */
+async function togglePause() {
+    const btn = els.btnPause;
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch('/api/toggle-pause', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+            throw new Error(data.detail || 'No se pudo cambiar la pausa');
+        }
+        // El estado real llega por WebSocket (pause_state), pero lo
+        // aplicamos también aquí por si el broadcast tarda.
+        applyPauseState(data.paused);
+    } catch (err) {
+        alert(`❌ ${err.message}`);
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+/**
+ * Refleja el estado de pausa en el botón y el badge de visión.
+ */
+function applyPauseState(paused) {
+    manualPaused = paused;
+    const btn = els.btnPause;
+    if (btn) {
+        btn.textContent = paused ? '▶️ Reanudar' : '⏸️ Pausar';
+        btn.classList.toggle('btn-resume', paused);
+    }
+    if (paused) {
+        stopSettleTimer();
+        els.visionState.textContent = '⏸ EN PAUSA';
+        els.visionState.className = 'vision-badge vision-PAUSED';
+    }
+}
+
+/**
+ * Consulta el estado de pausa al cargar para sincronizar el botón.
+ */
+async function syncPauseState() {
+    try {
+        const res = await fetch('/api/vision-status');
+        if (res.ok) {
+            const data = await res.json();
+            applyPauseState(data.paused);
+        }
+    } catch (err) {
+        console.error('Error consultando estado de visión:', err);
+    }
+}
+
+/**
  * Reinicia la partida completa, con confirmación.
  */
 async function restartGame() {
@@ -530,7 +704,9 @@ function updateWsStatus(state, text) {
 window.adjustPins = adjustPins;
 window.resetManual = resetManual;
 window.confirmShot = confirmShot;
+window.undoLastShot = undoLastShot;
 window.restartGame = restartGame;
+window.togglePause = togglePause;
 
 // Iniciar conexión al cargar la página
 document.addEventListener('DOMContentLoaded', () => {
