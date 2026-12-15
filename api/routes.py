@@ -119,21 +119,21 @@ async def root() -> RedirectResponse:
 @router.get("/setup", response_class=HTMLResponse)
 async def setup_page(request: Request) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
-        "setup.html", {"request": request},
+        request, "setup.html",
     )
 
 
 @router.get("/game", response_class=HTMLResponse)
 async def game_page(request: Request) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
-        "juego.html", {"request": request},
+        request, "juego.html",
     )
 
 
 @router.get("/results", response_class=HTMLResponse)
 async def results_page(request: Request) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
-        "resultados.html", {"request": request},
+        request, "resultados.html",
     )
 
 
